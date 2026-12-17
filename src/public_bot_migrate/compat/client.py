@@ -242,12 +242,17 @@ class SchwabCompatClient:
         contract_type: Any = "ALL",
         strike_count: int | None = None,
         include_underlying_quote: bool | None = True,
-        from_date: dt.date | str | None = None,
-        to_date: dt.date | str | None = None,
+        from_date: dt.date | dt.datetime | str | None = None,
+        to_date: dt.date | dt.datetime | str | None = None,
         strike: float | None = None,
         max_expirations: int = 8,
         **ignored_kwargs: Any,
     ) -> CompatResponse:
+        """Schwab's option chain JSON for up to ``max_expirations`` expirations.
+
+        ``from_date`` and ``to_date`` bound the expirations, both days included. Like
+        schwab-py, they take a date, a datetime (only its date counts) or an ISO date string.
+        """
         acct = self._resolve_account_id()
         clean_sym, itype = normalize_underlying(symbol)
         inst = OrderInstrument(symbol=clean_sym, type=itype)
@@ -257,8 +262,8 @@ class SchwabCompatClient:
         )
         all_exps = list(getattr(exp_resp, "expirations", []) or [])
 
-        start_d = dt.date.fromisoformat(from_date) if isinstance(from_date, str) else from_date
-        end_d = dt.date.fromisoformat(to_date) if isinstance(to_date, str) else to_date
+        start_d = _as_day(from_date)
+        end_d = _as_day(to_date)
 
         selected_exps: list[str] = []
         for e in all_exps:
@@ -425,6 +430,15 @@ class SchwabCompatClient:
                     time.sleep(min(float(retry_after), 5.0))
                     continue
                 raise
+
+
+def _as_day(value: dt.date | dt.datetime | str | None) -> dt.date | None:
+    """A chain date bound as a date. schwab-py sends a datetime's own date (no time zone change)."""
+    if isinstance(value, str):
+        return dt.date.fromisoformat(value)
+    if isinstance(value, dt.datetime):
+        return value.date()
+    return value
 
 
 def _as_utc(value: dt.datetime | dt.date) -> dt.datetime:

@@ -72,8 +72,11 @@ class CompatResponse:
     """Minimal httpx.Response-compatible wrapper so existing schwab-py checks work unchanged.
 
     Headers ignore case (``r.headers["location"]`` works), and the status helpers
-    (is_success, is_error, is_client_error, is_server_error, reason_phrase) and body
-    accessors (json, text, content) behave as they do on ``httpx.Response``.
+    (is_success, is_error, is_client_error, is_server_error, reason_phrase) behave as they do
+    on ``httpx.Response``. The body is kept parsed: ``text`` is its JSON encoding ("" when
+    empty) and ``content`` is ``text`` in UTF-8. As on httpx, ``json()`` raises
+    ``json.JSONDecodeError`` (a ValueError) for an empty body and passes keyword arguments
+    such as ``parse_float=Decimal`` to ``json.loads``.
     """
 
     def __init__(
@@ -124,9 +127,20 @@ class CompatResponse:
     def content(self) -> bytes:
         return self.text.encode("utf-8")
 
-    def json(self) -> Any:
+    def json(self, **kwargs: Any) -> Any:
+        """The parsed body. Keyword arguments go to ``json.loads`` on the body text.
+
+        An empty body (the 201 from place_order or replace_order) raises
+        ``json.JSONDecodeError``, a ValueError, as ``httpx.Response.json()`` does.
+        """
         if self._data is None:
-            raise ValueError("Response body is empty (e.g., 201 Created from place_order).")
+            raise json.JSONDecodeError(
+                "Expecting value: the response body is empty (e.g., 201 Created from place_order)",
+                "",
+                0,
+            )
+        if kwargs or isinstance(self._data, str):
+            return json.loads(self.text, **kwargs)
         return self._data
 
     def raise_for_status(self) -> CompatResponse:

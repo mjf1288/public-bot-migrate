@@ -304,10 +304,16 @@ def order_to_schwab_order(order: Any) -> dict[str, Any]:
     orderType NET_CREDIT or NET_DEBIT (Public signs credits negative), and each leg's
     quantity in contracts or shares rather than as a ratio.
 
+    Like Schwab's, the result carries orderStrategyType ("SINGLE"), complexOrderStrategyType
+    ("NONE" for one leg; "CUSTOM" for several, as Public does not report a strategy) and each
+    leg's orderLegType, which schwab.contrib.orders.construct_repeat_order needs.
+
     The result never carries a term parse_schwab_order refuses (childOrderStrategies,
     specialInstruction, price links, activationPrice, a non-standard stopType, an AM or PM
-    session), so a bot can read an order back and replace it. A Public 24-hour equity order
-    reads back with session "TWENTY_FOUR_HOURS", which is not a Schwab session value.
+    session, an unknown key), so a bot can read an order back and replace it. A Public 24-hour
+    equity order reads back with session "TWENTY_FOUR_HOURS", which is not a Schwab session
+    value: parse_schwab_order accepts it, but schwab-py's Session enum (and so
+    construct_repeat_order) does not.
     """
     inst = getattr(order, "instrument", None)
     legs_in = getattr(order, "legs", None) or []
@@ -331,6 +337,7 @@ def order_to_schwab_order(order: Any) -> dict[str, Any]:
                         is_option=is_option,
                     ),
                     "quantity": ratio * order_qty,
+                    "orderLegType": "OPTION" if is_option else "EQUITY",
                     "instrument": {
                         "assetType": "OPTION" if is_option else "EQUITY",
                         "symbol": _schwab_symbol(getattr(leg_inst, "symbol", ""), is_option),
@@ -353,6 +360,7 @@ def order_to_schwab_order(order: Any) -> dict[str, Any]:
                     is_option=is_option,
                 ),
                 "quantity": order_qty,
+                "orderLegType": "OPTION" if is_option else "EQUITY",
                 "instrument": {
                     "assetType": "OPTION" if is_option else "EQUITY",
                     "symbol": _schwab_symbol(getattr(inst, "symbol", ""), is_option),
@@ -364,6 +372,9 @@ def order_to_schwab_order(order: Any) -> dict[str, Any]:
     out: dict[str, Any] = {
         "orderId": getattr(order, "order_id", ""),
         "status": public_status_to_schwab(getattr(order, "status", "UNKNOWN")),
+        "orderStrategyType": "SINGLE",
+        # Public does not report a strategy, so a multi-leg order reads back as CUSTOM.
+        "complexOrderStrategyType": "CUSTOM" if len(legs_in) > 1 else "NONE",
         "orderType": order_type,
         "quantity": order_qty,
         "filledQuantity": filled,
