@@ -868,13 +868,17 @@ def test_dry_run_listing_sorts_a_cancelled_real_order_by_its_own_creation_time()
     assert [o["orderId"] for o in c.get_orders_for_account(ACCT, max_results=1).json()] == [new_id]
 
 
-def test_naive_clock_and_real_orders_list_together() -> None:
+def test_non_utc_clock_and_real_orders_list_together() -> None:
+    # Review 5 refuses a naive clock (tests/test_engine_review5.py); an aware clock in any
+    # zone is stored as UTC and lists with real orders' times.
+    from zoneinfo import ZoneInfo
+
     sdk = MockPublicSdkClient()
     real, _ = _single(limit="1.00")
     sdk.place_order(real)
     g = ExecutionGuard(
         sdk, GuardConfig(live=False, zero_dte_cutoff_et=None),
-        clock=lambda: dt.datetime(2026, 12, 17, 15, 0),  # naive, as datetime.now gives
+        clock=lambda: dt.datetime(2026, 12, 17, 10, 0, tzinfo=ZoneInfo("America/New_York")),
     )
     oid = g.submit_native_order(*_single(limit="1.20")).order_id
     res = g.replace_native_order(real.order_id, *_single(limit="1.05"))
@@ -882,7 +886,7 @@ def test_naive_clock_and_real_orders_list_together() -> None:
 
     assert set(g.simulated_order_ids()) == {oid, real.order_id}
     assert all(s.created_at.tzinfo is not None for s in g.simulated_orders.values())
-    assert g.now().tzinfo is not None
+    assert g.now() == dt.datetime(2026, 12, 17, 15, 0, tzinfo=UTC) and g.now().tzinfo is UTC
 
 
 # --- docs-tests 8: the errors bots are told to catch import from the package ---
