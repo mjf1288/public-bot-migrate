@@ -1,0 +1,16 @@
+---
+description: Rules for migrating schwab-py and tda-api options bots to the Public.com API
+globs: ["**/*.py"]
+alwaysApply: false
+---
+
+# Schwab / TDA to Public.com Migration Rule (Cursor)
+
+When migrating any file that imports `schwab` or `tda`:
+- Run `public-bot-migrate scan <file>` first to check coverage.
+- Prefer `public_bot_migrate.easy_client` for a minimal-diff Path A migration, or `public_api_sdk.PublicApiClient` + `public_bot_migrate.ExecutionGuard` for a clean Path B native port.
+- Remove Schwab OAuth callback URLs (`127.0.0.1:8182`) and 7-day `token.json` refresh loops; Public uses `ApiKeyAuthConfig(api_secret_key=os.environ["PUBLIC_API_SECRET_KEY"])` with automatic token refresh.
+- Public option symbols are compact OSI (`SPY261217P00713000`) with PM-settled index roots only (`SPXW`, `NDXP`).
+- Multi-leg credit orders take a **negative** `limit_price` on `MultilegOrderRequest` and `PreflightMultiLegRequest` (positive for debit).
+- Public supports `TimeInForce.DAY` and `TimeInForce.GTD` only (no `GTC`).
+- Never bypass preflight or enable `PUBLIC_LIVE=1` during migration. Always finish with `public-bot-migrate verify <file>`.

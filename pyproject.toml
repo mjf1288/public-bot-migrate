@@ -1,0 +1,61 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "public-bot-migrate"
+version = "0.1.0"
+description = "10-Minute Schwab-to-Public API migration kit for automated options traders"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "Apache-2.0"
+authors = [
+    {name = "Matthew Foster"},
+]
+keywords = ["public.com", "schwab-py", "tda-api", "options", "trading", "migration", "algotrading"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Financial and Insurance Industry",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+]
+dependencies = [
+    "publicdotcom-py>=0.2.2",
+]
+
+[project.optional-dependencies]
+schwab = [
+    "schwab-py>=1.6.0",
+]
+dev = [
+    "schwab-py>=1.6.0",
+    "pytest>=8.0",
+    "ruff>=0.6.0",
+    "mypy>=1.10",
+]
+
+[project.scripts]
+public-bot-migrate = "public_bot_migrate.cli.main:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.ruff]
+line-length = 110
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "W", "UP"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.mypy]
+python_version = "3.10"
+plugins = ["pydantic.mypy"]
+warn_unused_ignores = true
+ignore_missing_imports = true
