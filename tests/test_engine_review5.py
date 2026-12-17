@@ -75,6 +75,17 @@ def fast_reads(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(engine, "_READ_AFTER_PLACE_RETRY_S", 0.0)
 
 
+def _runtime_warnings(caught: list[warnings.WarningMessage], text: str = "") -> list[str]:
+    """RuntimeWarnings recorded by ``warnings.catch_warnings(record=True)`` that contain
+    ``text``. (``simplefilter("error")`` cannot show their absence: the guard emits them
+    through _safe_warn, which swallows a warning turned into an error.)"""
+    return [
+        str(w.message)
+        for w in caught
+        if issubclass(w.category, RuntimeWarning) and text in str(w.message)
+    ]
+
+
 def _guard(sdk: Any, *, live: bool, tmp_path: Path | None = None, **cfg: Any) -> ExecutionGuard:
     cfg.setdefault("zero_dte_cutoff_et", None)
     cfg.setdefault("replace_cancel_timeout_s", 0.0)
@@ -251,11 +262,13 @@ def test_a_dry_run_replace_does_not_block_a_live_replace_of_the_real_order() -> 
 
 class _FailThenFillSdk(MockPublicSdkClient):
     """The first ``fails`` placements time out before reaching Public; then the order is
-    created and fills at once (a marketable order)."""
+    created and fills at once (a marketable order). Without ``created_at``, Public's order
+    leaves out its creation time (the field is optional in the SDK)."""
 
-    def __init__(self, fails: int) -> None:
+    def __init__(self, fails: int, *, created_at: bool = True) -> None:
         super().__init__()
         self.fails = fails
+        self.created_at = created_at
 
     def place_order(self, request: Any, account_id: str | None = None) -> Any:
         if self.fails > 0:
@@ -265,6 +278,8 @@ class _FailThenFillSdk(MockPublicSdkClient):
         resp = super().place_order(request, account_id)
         order = self._orders_by_id[resp.order_id]
         order.status, order.filled_quantity = OrderStatus.FILLED, request.quantity
+        if not self.created_at:
+            order.created_at = None
         return resp
 
 
@@ -277,12 +292,33 @@ def test_fresh_re_send_after_placement_uncertain_that_fills_at_once_does_not_war
     with pytest.raises(PlacementUncertainError):
         g.submit_native_order(order, pre)
 
-    with warnings.catch_warnings():
-        warnings.simplefilter("error")  # no RuntimeWarning either
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
         res = g.submit_native_order(order, pre)  # the re-send the error says is safe
 
+    assert _runtime_warnings(caught, "already used") == []
     assert res.submitted and not any("already used" in w for w in res.warnings)
     assert [o.status for o in sdk._orders_by_id.values()] == [OrderStatus.FILLED]
+
+
+def test_re_send_of_an_uncertain_id_that_fills_with_no_creation_time_says_it_cannot_tell(
+    fast_reads: None,
+) -> None:
+    sdk = _FailThenFillSdk(fails=2, created_at=False)
+    g = _guard(sdk, live=True)
+    order, pre = _equity("250.00")
+    with pytest.raises(PlacementUncertainError):
+        g.submit_native_order(order, pre)
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        res = g.submit_native_order(order, pre)
+
+    # This send may well have placed it: "no new order was placed" would be a guess.
+    assert _runtime_warnings(caught, "no new order") == []
+    assert res.submitted and not any("no new order" in w for w in res.warnings)
+    assert any("cannot tell whether this send placed it" in w for w in res.warnings)
+    assert len(sdk._orders_by_id) == 1
 
 
 def test_re_placing_an_id_public_accepted_this_session_warns_even_while_it_is_new() -> None:
@@ -554,9 +590,10 @@ def test_audit_after_a_write_survives_a_clock_that_breaks(tmp_path: Path, mode: 
         sdk, GuardConfig(live=True, zero_dte_cutoff_et=None, audit_log_path=tmp_path / "audit.jsonl"),
         clock=clock,
     )
-    with warnings.catch_warnings():
-        warnings.simplefilter("error")  # no "Could not write the audit record" warning
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
         res = g.submit_native_order(*_equity("240.00"))
+    assert _runtime_warnings(caught, "audit record") == []  # "Could not write the audit record"
     assert res.submitted and not any("audit record" in w for w in res.warnings)
     records = [json.loads(x) for x in (tmp_path / "audit.jsonl").read_text().splitlines()]
     assert records[-1]["action"] == "live_order_submitted"
@@ -676,7 +713,60 @@ def test_live_place_under_an_id_from_an_earlier_session_warns_no_new_order() -> 
 
     assert res.submitted
     assert any(_ALREADY_USED in w and "CANCELLED" in w for w in res.warnings)
+    # The conclusion rests on comparing clocks, so the warning gives both times.
+    created = sdk.get_order(order.order_id).created_at
+    assert any(
+        f"created at {created.isoformat()}" in w and "by this machine's clock" in w
+        for w in res.warnings
+    )
     assert len(sdk._orders_by_id) == 1
+
+
+class _FillsAtOnceWithNoCreationTimeSdk(MockPublicSdkClient):
+    """Public fills a marketable order at once and leaves out its creation time (the field
+    is optional in the SDK)."""
+
+    def place_order(self, request: Any, account_id: str | None = None) -> Any:
+        resp = super().place_order(request, account_id)
+        order = self._orders_by_id[resp.order_id]
+        order.status, order.filled_quantity = OrderStatus.FILLED, request.quantity
+        order.created_at = None
+        return resp
+
+
+def test_new_live_order_that_fills_at_once_with_no_creation_time_does_not_warn() -> None:
+    sdk = _FillsAtOnceWithNoCreationTimeSdk()
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        res = _guard(sdk, live=True).submit_native_order(*_equity("240.00"))
+    assert _runtime_warnings(caught) == []
+    assert res.submitted and res.warnings == ()
+    assert len(sdk._orders_by_id) == 1
+
+
+class _Interrupted(BaseException):
+    """Stands for a KeyboardInterrupt or SystemExit that arrives during a network read."""
+
+
+def test_live_placement_is_audited_before_it_is_read_back(tmp_path: Path) -> None:
+    audit = tmp_path / "audit.jsonl"
+    on_disk_at_read: list[str] = []
+
+    class _InterruptedReadSdk(MockPublicSdkClient):
+        def get_order(self, order_id: str, account_id: str | None = None) -> Any:
+            if self.placed_orders:  # the read-back after the place
+                on_disk_at_read.append(audit.read_text() if audit.exists() else "")
+                raise _Interrupted()
+            return super().get_order(order_id, account_id)
+
+    sdk = _InterruptedReadSdk()
+    with pytest.raises(_Interrupted):
+        _guard(sdk, live=True, tmp_path=tmp_path).submit_native_order(*_equity("240.00"))
+
+    assert len(sdk.placed_orders) == 1
+    assert len(on_disk_at_read) == 1 and '"live_order_submitted"' in on_disk_at_read[0]
+    actions = [json.loads(line)["action"] for line in audit.read_text().splitlines()]
+    assert actions[-1] == "live_order_submitted"
 
 
 class _ReadFailsAfterPlaceSdk(MockPublicSdkClient):
@@ -698,9 +788,10 @@ class _ReadFailsAfterPlaceSdk(MockPublicSdkClient):
 def test_live_read_back_that_fails_gives_no_warning_and_no_wait(error: Exception) -> None:
     sdk = _ReadFailsAfterPlaceSdk(error)
     start = time.monotonic()
-    with warnings.catch_warnings():
-        warnings.simplefilter("error")
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
         res = _guard(sdk, live=True).submit_native_order(*_equity("240.00"))
+    assert _runtime_warnings(caught) == []
     assert res.submitted and res.warnings == ()
     assert sdk.reads == 1 and time.monotonic() - start < 1.0
     assert len(sdk.placed_orders) == 1
@@ -759,7 +850,45 @@ def test_ambiguous_failure_re_sent_once_says_so(fast_reads: None) -> None:
     with pytest.raises(PlacementUncertainError) as info:
         _guard(sdk, live=True).submit_native_order(*_equity("240.00"))
     assert info.value.resent is True and "re-sent it once" in str(info.value)
+    assert "Public had no order under that order_id afterwards" in str(info.value)  # a 404
     assert len(sdk.placed_orders) == 2
+
+
+class _TimeoutThenUnreadableSdk(MockPublicSdkClient):
+    """The first ``fails`` placements time out before reaching Public, and every read
+    fails with a 502."""
+
+    def __init__(self, fails: int) -> None:
+        super().__init__()
+        self.fails = fails
+
+    def place_order(self, request: Any, account_id: str | None = None) -> Any:
+        if self.fails > 0:
+            self.fails -= 1
+            self.placed_orders.append(request)
+            raise TimeoutError("read timed out")
+        return super().place_order(request, account_id)
+
+    def get_order(self, order_id: str, account_id: str | None = None) -> Any:
+        raise ServerError("Bad Gateway", status_code=502)
+
+
+def test_re_send_after_a_lookup_that_failed_does_not_say_public_had_no_order() -> None:
+    sdk = _TimeoutThenUnreadableSdk(fails=2)
+    with pytest.raises(PlacementUncertainError) as info:
+        _guard(sdk, live=True).submit_native_order(*_equity("240.00"))
+    assert info.value.resent is True and len(sdk.placed_orders) == 2
+    assert "looking for the order afterwards failed (ServerError" in str(info.value)
+    assert "Public had no order" not in str(info.value)
+
+
+def test_accepted_re_send_after_a_lookup_that_failed_does_not_say_public_had_no_order() -> None:
+    sdk = _TimeoutThenUnreadableSdk(fails=1)
+    with pytest.warns(RuntimeWarning, match="looking for the order afterwards failed"):
+        res = _guard(sdk, live=True).submit_native_order(*_equity("240.00"))
+    assert res.submitted and len(sdk.placed_orders) == 2
+    assert any("looking for the order afterwards failed (ServerError" in w for w in res.warnings)
+    assert not any("Public had no order" in w for w in res.warnings)
 
 
 @pytest.mark.parametrize("resent", [True, False])

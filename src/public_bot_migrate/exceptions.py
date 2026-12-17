@@ -97,9 +97,10 @@ class PlacementUncertainError(MigrationError):
     happens in two ways, told apart by ``resent``:
 
     * The first attempt failed ambiguously (a timeout, a connection error, a 5xx, 408 or
-      429), Public showed no order under that id, and the guard re-sent the order once under
-      the same order_id; that failed too. ``resent`` is True and ``cause`` is the re-send's
-      error (the first error is named in the message).
+      429), the guard did not find the order under that id (Public answered 404, or looking
+      for it failed; the message says which), and it re-sent the order once under the same
+      order_id; that failed too. ``resent`` is True and ``cause`` is the re-send's error (the
+      first error is named in the message).
     * Public refused the order with a 4xx, but looking for it afterwards failed, so the
       guard cannot rule out that an earlier attempt (before the SDK's retries) was accepted.
       Nothing was re-sent. ``resent`` is False and ``cause`` (also ``__cause__``) is the

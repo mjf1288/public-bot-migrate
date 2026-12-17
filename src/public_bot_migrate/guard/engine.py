@@ -86,6 +86,13 @@ _ID_ALREADY_USED = (
     "order_id {order_id} was already used; Public treats it as the same order, so no new order "
     "was placed (Public reports it as {status})."
 )
+# The same conclusion drawn from Public's creation time, so it depends on this machine's clock.
+_ID_CREATED_EARLIER = (
+    "order_id {order_id} was already used; Public treats it as the same order, so no new order "
+    "was placed (Public reports it as {status}, created at {created}, more than {skew} minutes "
+    "before this submit started at {started} by this machine's clock; it could only be a new "
+    "order if this machine's clock were that far ahead of Public's)."
+)
 
 REPLACE_ATOMIC = "atomic"
 REPLACE_CANCEL_THEN_PLACE = "cancel_then_place"
@@ -414,25 +421,34 @@ class ExecutionGuard:
         Public treats a reused order_id as the same order. Dry-run therefore simulates a new
         order only when the id is unused: in the simulated book, among this process's live
         orders, and at Public (a read-only get_order before the simulated place). Live, the
-        order is read back once after the place, and a warning (also emitted as a
-        RuntimeWarning) says no new order was placed when:
+        order is read back once after the place and after its audit record is written, and a
+        warning (also emitted as a RuntimeWarning) says no new order was placed when:
 
         * this process already saw Public accept an order under the id; or
-        * Public's order under the id was created before this submit started (allowing for
-          clock skew), or is finished and gives no creation time. This covers an id used in an
-          earlier session, and an id whose earlier send in this process was uncertain.
+        * Public's order under the id was created more than 5 minutes (the allowance for the
+          difference between the two clocks) before this submit started, by this machine's
+          clock. This covers an id used in an earlier session (get_order sees the last 30
+          days) and an id whose earlier send in this process was uncertain. The warning gives
+          both times: if this machine's clock is more than 5 minutes fast, a new order looks
+          older than it is.
 
-        A failed read-back gives no warning (for an id this process sent before, a warning
-        says the check could not run) and never fails the placement.
+        A missing creation time is not taken as evidence. For an id whose earlier send in this
+        process was uncertain, an order that is finished and gives no creation time gets a
+        warning that the guard cannot tell whether this send placed it; for any other id it
+        gets none. A failed read-back never fails the placement: for an id this process saw
+        Public accept, the warning still says no new order was placed; for an id whose earlier
+        send was uncertain, a warning says the check could not run; for an id this process
+        never sent, there is no warning. These "cannot tell" warnings are only in
+        GuardResult.warnings.
 
         When a live placement raises, the guard looks for the order under its order_id. If
         Public has it, it is returned as placed, with a warning; that includes an order that
         is already cancelled, expired or rejected but filled in part. If not, a definite
         refusal (a 4xx other than 408 and 429) is re-raised as is, unless the lookup itself
         failed: then it raises PlacementUncertainError without re-sending. Any other error is
-        ambiguous: the guard re-sends once under the same order_id (Public treats that as the
-        same order, so it cannot create a second one), and if that fails too it raises
-        PlacementUncertainError. Both carry the order_id.
+        ambiguous: whether the lookup answered 404 or failed, the guard re-sends once under
+        the same order_id (Public treats that as the same order, so it cannot create a second
+        one), and if that fails too it raises PlacementUncertainError. Both carry the order_id.
         """
         kwargs = {"account_id": account_id} if account_id else {}
         preflight_resp = self._validate(translated, account_id=account_id)
@@ -481,9 +497,8 @@ class ExecutionGuard:
             return self._recover_failed_place(translated, preflight_resp, account_id, kwargs, exc)
         new_id = getattr(resp, "order_id", None) or translated.order_id
         self._remember_live_id(new_id, confirmed=True)
-        reuse_warnings = self._reused_id_warnings(
-            new_id, submit_started, kwargs, used_before=used_before, confirmed=confirmed_before
-        )
+        # Record the write before the read-back, which is a network call that can be slow or
+        # interrupted.
         audit_warnings = self._audit_after_write(
             action="live_order_submitted",
             order_id=new_id,
@@ -491,6 +506,9 @@ class ExecutionGuard:
             contracts=translated.total_contracts,
             preflight=preflight_resp,
             submitted=True,
+        )
+        reuse_warnings = self._reused_id_warnings(
+            new_id, submit_started, kwargs, used_before=used_before, confirmed=confirmed_before
         )
         return GuardResult(
             submitted=True,
@@ -538,11 +556,14 @@ class ExecutionGuard:
         confirmed: bool,
     ) -> tuple[str, ...]:
         """After a successful live place: a warning when Public answered with an existing
-        order under ``order_id`` rather than placing a new one (see submit_translated).
+        order under ``order_id`` rather than placing a new one, or when it cannot tell for an
+        id whose earlier send was uncertain (see submit_translated).
 
         ``used_before`` says this process sent the id live before, and ``confirmed`` that it
-        saw Public accept an order under it. An id this process never sent is read once (a
-        404 or a failed read means a new order, and gives no warning)."""
+        saw Public accept an order under it. Evidence that no new order was placed is a
+        confirmed earlier use, or a creation time older than ``submitted_at`` minus the
+        clock-skew allowance; a missing creation time is not. An id this process never sent
+        is read once, without retrying a 404; a 404 or a failed read gives no warning."""
         try:
             if used_before:
                 order = self._broker_get_order(order_id, kwargs)
@@ -563,10 +584,30 @@ class ExecutionGuard:
             else:
                 return ()
         else:
-            if not confirmed and not _predates(order, submitted_at):
-                return ()
             status = _status_str(getattr(order, "status", "")) or "UNKNOWN"
-            message = _ID_ALREADY_USED.format(order_id=order_id, status=status)
+            created = _utc_or_none(getattr(order, "created_at", None))
+            if confirmed:
+                message = _ID_ALREADY_USED.format(order_id=order_id, status=status)
+            elif created is not None and created < submitted_at - _CLOCK_SKEW:
+                message = _ID_CREATED_EARLIER.format(
+                    order_id=order_id,
+                    status=status,
+                    created=created.isoformat(),
+                    skew=int(_CLOCK_SKEW.total_seconds() // 60),
+                    started=submitted_at.isoformat(),
+                )
+            elif used_before and created is None and status in _TERMINAL_STATUSES:
+                # An order that filled at once looks like this too, so this is not evidence
+                # either way.
+                return (
+                    f"order_id {order_id} was sent earlier in this session with an uncertain "
+                    f"outcome, and Public reports its order under it as {status} with no creation "
+                    "time, so the guard cannot tell whether this send placed it or Public "
+                    "returned the order from the earlier send. Either way Public has one order "
+                    f"under this order_id. Read order {order_id} before acting.",
+                )
+            else:
+                return ()
         _safe_warn(message, stacklevel=4)  # seen even by a bot that never reads GuardResult
         return (message,)
 
@@ -658,8 +699,17 @@ class ExecutionGuard:
                 ),
                 resent=False,
             ) from exc
-        # Ambiguous and not found: re-send once under the same order_id. Public treats a
-        # reused order_id as the same order, so this cannot create a second order.
+        # Ambiguous and not found (a 404, or the lookup failed): re-send once under the same
+        # order_id. Public treats a reused order_id as the same order, so this cannot create a
+        # second order.
+        looked = (
+            "Public had no order under that order_id afterwards"
+            if read_error is None
+            else (
+                "looking for the order afterwards failed "
+                f"({type(read_error).__name__}: {read_error})"
+            )
+        )
         self._audit_after_write(
             action="live_order_resent", submitted=False, reason=f"after {type(exc).__name__}", **audit
         )
@@ -675,16 +725,13 @@ class ExecutionGuard:
             raise PlacementUncertainError(
                 order_id,
                 again,
-                detail=(
-                    f"The first attempt raised {type(exc).__name__}: {exc}, and Public had no "
-                    "order under that order_id afterwards."
-                ),
+                detail=f"The first attempt raised {type(exc).__name__}: {exc}, and {looked}.",
                 resent=True,
             ) from again
         note = (
-            f"Placing order {order_id} raised {type(exc).__name__}: {exc}, and Public had no "
-            "order under that order_id afterwards. The guard re-sent it once under the same "
-            "order_id (Public treats that as the same order) and Public accepted it."
+            f"Placing order {order_id} raised {type(exc).__name__}: {exc}, and {looked}. The "
+            "guard re-sent it once under the same order_id (Public treats that as the same "
+            "order) and Public accepted it."
         )
         return self._placed_despite_error(translated, preflight_resp, resp, note, audit)
 
@@ -1747,17 +1794,6 @@ def _definitely_refused(exc: BaseException) -> bool:
     """
     status = getattr(exc, "status_code", None) if isinstance(exc, APIError) else None
     return isinstance(status, int) and 400 <= status < 500 and status not in (408, 429)
-
-
-def _predates(order: Any, started: dt.datetime) -> bool:
-    """True when Public's ``order`` is older than a write started at ``started`` (this
-    machine's real UTC time): created before it, allowing for clock skew, or finished with
-    no creation time to tell. The rule _stale_replacement uses."""
-    status = _status_str(getattr(order, "status", ""))
-    created = _utc_or_none(getattr(order, "created_at", None))
-    if created is None:
-        return status in _TERMINAL_STATUSES
-    return created < started - _CLOCK_SKEW
 
 
 def _stale_replacement(order: Any, order_id: str, cancel_sent_at: dt.datetime) -> str | None:
