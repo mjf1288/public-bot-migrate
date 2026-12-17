@@ -60,7 +60,10 @@ def _run_verify(args: argparse.Namespace) -> Any:
     """verify_script, with SIGTERM and SIGHUP turned into an exit, so that verify stops the
     bot's processes and cleans up on the way out (Ctrl-C already does, as KeyboardInterrupt)."""
     previous = {}
-    for sig in (signal.SIGTERM, signal.SIGHUP):
+    for name in ("SIGTERM", "SIGHUP"):
+        sig = getattr(signal, name, None)  # no SIGHUP on Windows, where verify refuses to run
+        if sig is None:
+            continue
         try:
             previous[sig] = signal.signal(sig, _stop_on_signal)
         except (ValueError, OSError):  # not the main thread, or not on this platform

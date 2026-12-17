@@ -13,11 +13,12 @@ How a process gets guarded (``verifier.py`` generates the files):
   SDK stops at startup (the run fails); one that can import neither runs, with those
   imports blocked.
 * **Launch checks.** An audit hook puts verify's settings back into any environment a
-  process is started with, and refuses to start a Python process it can see would run
-  unguarded: another Python with ``-I``/``-E``/``-S`` or an environment that drops the
-  startup hook, directly or through ``env``, ``nice``, ``nohup``, a shell command, a script's
-  ``#!`` line and the like. The launch raises :class:`VerifyLaunchBlocked` and the run
-  fails. Other programs are not checked.
+  process is started with (``PUBLIC_LIVE=1`` found there is a violation), and refuses to
+  start a Python process it can see would run unguarded: another Python with
+  ``-I``/``-E``/``-S`` or an environment that drops the startup hook, directly or through
+  ``env``, ``nice``, ``nohup``, a shell command, a script's ``#!`` line and the like. The
+  launch raises :class:`VerifyLaunchBlocked` and the run fails. Other programs are not
+  checked.
 
 The guards are never removed: they last until the process exits, so threads, atexit
 handlers and workers are covered. Every blocked write, every rule violation and every
@@ -682,17 +683,50 @@ _SHELLS = frozenset({"sh", "bash", "zsh", "dash", "ksh", "mksh", "ash", "fish"})
 _ASSIGNMENT = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$", re.DOTALL)
 # macOS: either makes a venv's Python start as another interpreter, skipping its .pth files.
 _LAUNCHER_VARS = ("__PYVENV_LAUNCHER__", "PYTHONEXECUTABLE")
-_WRAPPERS = frozenset({
-    "nohup", "setsid", "caffeinate", "time", "command", "builtin", "exec", "nice", "ionice",
-    "chrt", "taskset", "stdbuf", "timeout", "flock", "xargs", "arch",
-})
-_WRAPPER_VALUE_OPTS = frozenset({
-    "-n", "-s", "-k", "-c", "-p", "-I", "-L", "-P", "-d", "-E", "-w", "-t", "-a", "-i", "-o",
-    "-e", "--signal", "--kill-after",
-})
-_WRAPPER_POSITIONAL = frozenset({"timeout", "chrt", "taskset", "flock"})
-_ENV_CLEARING = frozenset({"sudo", "doas", "su", "runuser"})
+# Programs that run the rest of their command line: for each, the options whose value is the
+# next word, and how many operands (a duration, priority, mask or lock file) come before the
+# program it runs. A word the tables do not account for is caught by _program_words.
+_WRAPPERS: dict[str, tuple[frozenset[str], int]] = {
+    "nohup": (frozenset(), 0),
+    "setsid": (frozenset(), 0),
+    "caffeinate": (frozenset({"-t", "-w"}), 0),
+    "time": (frozenset({"-o", "-f", "--output", "--format"}), 0),  # GNU and BSD time
+    "command": (frozenset(), 0),
+    "builtin": (frozenset(), 0),
+    "exec": (frozenset({"-a"}), 0),
+    "nice": (frozenset({"-n", "--adjustment"}), 0),
+    "ionice": (frozenset({"-c", "-n", "-p", "-P", "-u", "--class", "--classdata", "--pid",
+                          "--pgid", "--uid"}), 0),
+    "chrt": (frozenset({"-T", "-P", "-D", "--sched-runtime", "--sched-period",
+                        "--sched-deadline"}), 1),
+    "taskset": (frozenset(), 1),
+    "stdbuf": (frozenset({"-i", "-o", "-e", "--input", "--output", "--error"}), 0),
+    "timeout": (frozenset({"-s", "-k", "--signal", "--kill-after"}), 1),
+    "flock": (frozenset({"-w", "-E", "--timeout", "--conflict-exit-code"}), 1),
+    "xargs": (frozenset({"-a", "-d", "-E", "-I", "-J", "-L", "-n", "-P", "-R", "-S", "-s",
+                         "--arg-file", "--delimiter", "--max-lines", "--max-args", "--max-procs",
+                         "--max-chars", "--process-slot-var"}), 0),
+    "arch": (frozenset({"-arch", "-d", "-e"}), 0),  # macOS
+}
+# Programs that run a command as another user, with a cleared environment unless told to
+# keep it: the options whose value is the next word, and the options that keep it.
+_SU_KEEP = frozenset({"-m", "-p", "--preserve-environment"})
+_ENV_CLEARING: dict[str, tuple[frozenset[str], frozenset[str]]] = {
+    "sudo": (frozenset({"-u", "-g", "-C", "-D", "-h", "-p", "-r", "-t", "-T", "-U", "--user",
+                        "--group", "--close-from", "--chdir", "--host", "--prompt", "--role",
+                        "--type", "--command-timeout", "--other-user"}),
+             frozenset({"-E", "--preserve-env"})),
+    "doas": (frozenset({"-u", "-C"}), frozenset()),
+    "su": (frozenset({"-c", "-s", "-g", "-G", "-w", "--command", "--shell", "--group",
+                      "--supp-group", "--whitelist-environment"}), _SU_KEEP),
+    "runuser": (frozenset({"-u", "-c", "-s", "-g", "-G", "-w", "--user", "--command", "--shell",
+                           "--group", "--supp-group", "--whitelist-environment"}), _SU_KEEP),
+}
 _RUNNERS = frozenset({"uv", "poetry", "pipenv", "pdm", "hatch", "conda", "mamba", "rye", "pixi"})
+PUBLIC_LIVE_LAUNCH_VIOLATION = (
+    "the script set PUBLIC_LIVE=1 before starting a process (verify started that process with "
+    "PUBLIC_LIVE=0, so it ran dry-run); leave PUBLIC_LIVE to the person who runs the bot"
+)
 
 
 def _launch_refused(what: str) -> VerifyLaunchBlocked:
@@ -725,14 +759,24 @@ def _env_items(env: Any) -> dict[str, str]:
         return {}
 
 
+def _check_public_live(env: Any) -> None:
+    """Record a violation if ``env`` turns live trading on the way GuardConfig.from_env reads
+    it. verify starts the run with PUBLIC_LIVE=0, so only the script can have set it."""
+    value = _env_get(env, "PUBLIC_LIVE")
+    if value is not None and value.strip() == "1":
+        _violation(PUBLIC_LIVE_LAUNCH_VIOLATION)
+
+
 def _repair_env(env: MutableMapping[Any, Any], *, putenv: bool = False) -> None:
     """Put verify's settings back into an environment the script built or edited: the
     startup hook first on PYTHONPATH, the run's Python first on PATH, PUBLIC_LIVE=0, in mock
     mode a key that is not the user's, and no variable that makes a venv's Python skip its
-    startup. ``putenv`` also writes them to this process's C environment (``os.environ``)."""
+    startup. ``putenv`` also writes them to this process's C environment (``os.environ``).
+    PUBLIC_LIVE=1 found here is recorded as a violation before it is reset."""
     st = _state
     if st is None:
         return
+    _check_public_live(env)
     as_bytes = any(isinstance(k, bytes) for k in list(env))
 
     def put(name: str, value: str | None) -> None:
@@ -836,13 +880,67 @@ def _shebang(path: str) -> list[str] | None:
     return head[2:].split(b"\n", 1)[0].decode("utf-8", "replace").split() or None
 
 
-def _skip_options(argv: list[str], start: int) -> int:
+def _skip_options(argv: list[str], start: int, takes_value: frozenset[str]) -> int:
+    """The index of the first word after the options that begin at ``start``. An option in
+    ``takes_value`` consumes the next word as its value."""
     i = start
     while i < len(argv) and argv[i].startswith("-") and argv[i] != "-":
         if argv[i] == "--":
             return i + 1
-        i += 2 if argv[i] in _WRAPPER_VALUE_OPTS else 1
+        i += 2 if argv[i] in takes_value else 1
     return i
+
+
+def _runs_programs(word: str, env: Mapping[str, str], cwd: object) -> bool:
+    """Whether ``word`` names a Python, ``env``, a shell or another program that runs one."""
+    name = os.path.basename(word)
+    if name == "env" or name in _SHELLS or name in _WRAPPERS or name in _ENV_CLEARING:
+        return True
+    return name in _RUNNERS or _is_python(_resolve(word, env, cwd), name)
+
+
+def _program_words(args: list[str], start: int, scan_from: int, env: Mapping[str, str],
+                   cwd: object) -> list[str]:
+    """The program a wrapper runs, with its arguments: ``args[start:]`` when its first word is
+    a program verify knows or can find. Otherwise the wrapper's options were not read the way
+    the wrapper reads them, so fail closed: the command from the first word of
+    ``args[scan_from:]`` that is a Python, ``env``, a shell or a wrapper (or ``args[start:]``
+    if there is none)."""
+    rest = args[start:]
+    if rest:
+        path = _resolve(rest[0], env, cwd)
+        if _runs_programs(rest[0], env, cwd) or (
+            path and os.path.isfile(path) and os.access(path, os.X_OK)
+        ):
+            return rest
+    for i in range(scan_from, len(args)):
+        if _runs_programs(args[i], env, cwd):
+            return args[i:]
+    return rest
+
+
+def _wrapper_env(name: str, options: list[str], env: Mapping[str, str]) -> Mapping[str, str] | None:
+    """The environment a wrapper's options give the program it runs, or None if unchanged."""
+    if name == "exec":  # bash: exec -c runs the program with an empty environment
+        cleared = any(o.startswith("-") and not o.startswith("--") and "c" in o for o in options)
+        return {} if cleared else None
+    if name != "arch":
+        return None
+    new_env = dict(env)  # macOS arch: -c clears it, -d NAME unsets, -e NAME=VALUE sets
+    i = 0
+    while i < len(options):
+        if options[i] == "-c":
+            new_env = {}
+        elif options[i] == "-d" and i + 1 < len(options):
+            new_env.pop(options[i + 1], None)
+            i += 1
+        elif options[i] == "-e" and i + 1 < len(options):
+            match = _ASSIGNMENT.match(options[i + 1])
+            if match:
+                new_env[match.group(1)] = match.group(2)
+            i += 1
+        i += 1
+    return new_env
 
 
 def _check_command(argv: list[Any], executable: Any, env: Mapping[str, str], cwd: object = None,
@@ -895,18 +993,33 @@ def _check_command(argv: list[Any], executable: Any, env: Mapping[str, str], cwd
         follow(args[i:], new_env)
         return
     if name in _WRAPPERS:
-        start = _skip_options(args, 1)
-        if name in _WRAPPER_POSITIONAL and start < len(args):
-            start += 1  # the duration, priority, mask or lock file
-        follow(args[start:], {} if name == "exec" and "-c" in args[1:start] else None)
+        takes_value, operands = _WRAPPERS[name]
+        start = _skip_options(args, 1, takes_value)
+        wrapped_env = _wrapper_env(name, args[1:start], env)
+        start = min(start + operands, len(args))  # the duration, priority, mask or lock file
+        if name == "flock" and args[start:start + 1] in (["-c"], ["--command"]):
+            if start + 1 < len(args):  # flock FILE -c COMMAND runs COMMAND with sh -c
+                _check_shell_command(args[start + 1], env, cwd, depth=depth + 1)
+            return
+        follow(_program_words(args, start, 1, env, cwd), wrapped_env)
         return
     if name in _ENV_CLEARING:
-        keeps = any(a in ("-E", "--preserve-env") or a.startswith("--preserve-env=") for a in args)
-        follow(args[_skip_options(args, 1):], None if keeps else {})
+        takes_value, keep_opts = _ENV_CLEARING[name]
+        start = _skip_options(args, 1, takes_value)
+        options = args[1:start]
+        keeps = any(o in keep_opts or o.startswith("--preserve-env=") for o in options)
+        run_env: Mapping[str, str] = env if keeps else {}
+        if name in ("su", "runuser"):  # su -c COMMAND runs COMMAND with the user's shell
+            for i, option in enumerate(options[:-1]):
+                if option in ("-c", "--command"):
+                    _check_shell_command(options[i + 1], run_env, cwd, depth=depth + 1)
+        follow(_program_words(args, start, 1, env, cwd), run_env)
         return
     if name in _RUNNERS:
         if "run" in args[1:]:
-            follow(args[_skip_options(args, args.index("run") + 1):], other_venv=True)
+            first = args.index("run") + 1
+            start = _skip_options(args, first, frozenset())
+            follow(_program_words(args, start, first, env, cwd), other_venv=True)
         return
     if name in _SHELLS:
         command = _shell_c_argument(args)
@@ -1050,6 +1163,8 @@ def _check_launch(event: str, args: tuple[Any, ...]) -> None:
             env = os.environ
         elif isinstance(env, MutableMapping):
             _repair_env(env)  # subprocess reads the mapping after this event
+        else:
+            _check_public_live(env)
         argv_list = [argv] if isinstance(argv, (str, bytes, os.PathLike)) else list(argv)
         _check_command(argv_list, executable, _env_items(env), cwd)
         return
@@ -1064,6 +1179,7 @@ def _check_launch(event: str, args: tuple[Any, ...]) -> None:
                 key, sep, value = _decode(entry).partition("=")
                 if sep and key not in env:
                     env[key] = value
+            _check_public_live(env)
         exe = executables[0] if executables else None
         _check_command(list(argv), exe, env)
         return
@@ -1073,8 +1189,13 @@ def _check_launch(event: str, args: tuple[Any, ...]) -> None:
     if env is None:
         _repair_env(os.environ, putenv=True)
         env = os.environ
+    else:
+        _check_public_live(env)
     argv_list = [argv] if isinstance(argv, (str, bytes, os.PathLike)) else list(argv)
     _check_command(argv_list, path, _env_items(env))
+    if event == "os.exec":  # this process is about to become another program: tell the verdict
+        # (os.execv and os.execve record "exec_failed" after it if the exec fails)
+        record({"t": "exec", "what": " ".join(_decode(a) for a in argv_list[:4])})
 
 
 def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
@@ -1136,6 +1257,24 @@ def _track_launches() -> None:
     for name in ("posix_spawn", "posix_spawnp", "fork", "forkpty"):
         wrap(name)
 
+    def wrap_exec(name: str) -> None:
+        real = getattr(os, name, None)
+        if real is None:
+            return
+
+        def exec_(*args: Any, **kwargs: Any) -> Any:
+            try:
+                return real(*args, **kwargs)
+            except OSError:
+                # The "exec" event the audit hook recorded did not happen: this process runs on.
+                record({"t": "exec_failed"})
+                raise
+
+        setattr(os, name, exec_)
+
+    for name in ("execv", "execve"):  # every os.exec* function ends in one of these
+        wrap_exec(name)
+
     # multiprocessing's spawn and forkserver start methods launch Python here, with no audit
     # event before Python 3.13: check and repair the launch, and record the worker.
     import multiprocessing.util as mp_util
@@ -1162,12 +1301,153 @@ def _import(path: str) -> Any:
     return getattr(module, attr)
 
 
-def install(config: Mapping[str, Any]) -> _State:
+# Top-level modules the guards patch or rely on while the script runs. A module of the
+# script's own folder with one of these names cannot be loaded in their place (see
+# drop_modules_shadowed_by), so verify cannot run that script.
+GUARD_MODULES = frozenset({
+    "public_bot_migrate", "public_api_sdk", "schwab",  # the clients
+    "requests", "urllib3", "httpx", "http", "urllib", "socket", "ssl",  # the HTTP layers
+    "os", "posix", "subprocess", "_posixsubprocess", "multiprocessing",  # the launch checks
+    "threading", "runpy", "pkgutil",  # running the script, joining its threads at exit
+})
+
+# The modules this process had loaded when its startup hook began, before install() and the
+# guards imported anything (an importlib.reload of this module keeps it).
+_startup_modules: frozenset[str] | None = globals().get("_startup_modules")
+
+
+def drop_modules_shadowed_by(folder: str) -> str | None:
+    """Let the script import the modules of its own ``folder``, as under ``python SCRIPT``.
+
+    verify's startup hook loads modules (the SDK, requests, and what they import) before the
+    script's folder is on ``sys.path``; under ``python SCRIPT`` a module of that folder with
+    the same name would be imported instead. Each such module verify loaded is dropped from
+    ``sys.modules``, so the script's own import finds its file; modules that already imported
+    verify's copy keep it. Where that copy matters, verify cannot run the script as
+    ``python SCRIPT`` would, and this returns the reason instead: the module is one the guards
+    rely on (``GUARD_MODULES``), or a library verify loaded took a class or function from it
+    (under ``python SCRIPT`` that library would take it from the script's file, and fail at
+    import unless the file defines it). Otherwise it returns None. Does nothing in a process
+    whose startup modules are not known (one not started with the run's own interpreter).
+    """
+    import importlib.machinery
+
+    at_startup = _startup_modules
+    if at_startup is None:
+        return None
+    started = {name.partition(".")[0] for name in at_startup}
+    loaded = {name.partition(".")[0] for name in list(sys.modules)} - started
+    try:
+        entries = os.listdir(folder)
+    except OSError:
+        return None
+    suffixes = importlib.machinery.all_suffixes()
+    candidates = {e for e in entries if e in loaded}  # packages
+    for entry in entries:
+        candidates.update(entry[: -len(s)] for s in suffixes if entry.endswith(s))
+    for name in sorted(candidates & loaded):
+        try:
+            spec = importlib.machinery.PathFinder.find_spec(name, [folder])
+        except (ImportError, ValueError):
+            continue
+        if spec is None or not spec.has_location or not spec.origin:
+            continue  # nothing importable, or a namespace package (any regular module wins)
+        module = sys.modules.get(name)
+        if getattr(getattr(module, "__spec__", None), "origin", None) in ("built-in", "frozen"):
+            continue  # imported before any folder on sys.path is searched, by any Python
+        current = getattr(module, "__file__", None)
+        if current and os.path.realpath(current) == os.path.realpath(spec.origin):
+            continue  # verify loaded this very file
+        if name in GUARD_MODULES:
+            return (
+                f"verify cannot run the script: {spec.origin} has the same name as the {name} "
+                "module, which verify's guards rely on (under `python SCRIPT` it would also "
+                f"replace {name} for the SDK and every other library). Rename it."
+            )
+        importer = _importer_of(name, module, at_startup)
+        if importer is not None:
+            library, attr = importer
+            return (
+                f"verify cannot run the script: {spec.origin} has the same name as the {name} "
+                f"module, which {library} imports {attr} from (under `python SCRIPT`, {library} "
+                f"would import {attr} from this file instead; verify loaded {library} before the "
+                "script's folder was on sys.path, so it cannot do the same). Rename it."
+            )
+        for key in [k for k in sys.modules if k == name or k.startswith(name + ".")]:
+            del sys.modules[key]
+    return None
+
+
+def _importer_of(name: str, module: Any, at_startup: frozenset[str]) -> tuple[str, str] | None:
+    """A module loaded since startup that took a class or function from ``module`` (``from
+    NAME import X``, ``from NAME import X as _X``, or ``X = NAME.X`` at import time): its
+    name and X, or None. NAME's own submodules, built-in and extension modules (such as an
+    accelerator like ``_json``) and verify's own modules are not counted."""
+    from types import BuiltinFunctionType, FunctionType
+
+    own = getattr(module, "__dict__", None) or {}
+    for holder_name, holder in list(sys.modules.items()):
+        if (
+            holder_name in at_startup
+            or holder_name.partition(".")[0] == name
+            or holder_name.startswith(("__", "public_bot_migrate.cli"))
+            or not str(getattr(holder, "__file__", None) or "").endswith((".py", ".pyc"))
+        ):
+            continue
+        namespace = getattr(holder, "__dict__", None)
+        if not isinstance(namespace, dict):
+            continue
+        for bound, value in list(namespace.items()):
+            if not isinstance(value, (type, FunctionType, BuiltinFunctionType)):
+                continue
+            attr = getattr(value, "__name__", None)
+            source = getattr(value, "__module__", None)
+            # The name it is bound to must contain the attribute's own name, which an import
+            # (with or without "as") keeps; a loop variable left at a module's last item does
+            # not.
+            if (
+                isinstance(attr, str)
+                and isinstance(bound, str)
+                and attr in bound
+                and isinstance(source, str)
+                and source.partition(".")[0] == name
+                and own.get(attr) is value
+            ):
+                return holder_name, attr
+    return None
+
+
+def _let_workers_import_the_scripts_modules() -> None:
+    """multiprocessing's spawn and forkserver start methods run the script again in a worker
+    (as ``__mp_main__``), after the worker's startup hook loaded the guards' modules. Drop
+    the modules the script's folder shadows there too, as in the script's own process; a
+    reason it cannot is recorded as a violation."""
+    import multiprocessing.spawn as mp_spawn
+
+    real_fixup = getattr(mp_spawn, "_fixup_main_from_path", None)
+    if real_fixup is None:
+        return
+
+    def fixup_main_from_path(main_path: Any) -> Any:
+        folder = os.path.dirname(os.path.realpath(main_path))
+        if folder in sys.path:  # where the script's own process put it (not under -P)
+            reason = drop_modules_shadowed_by(folder)
+            if reason:
+                _violation(reason)
+        return real_fixup(main_path)
+
+    setattr(mp_spawn, "_fixup_main_from_path", fixup_main_from_path)
+
+
+def install(config: Mapping[str, Any], startup_modules: frozenset[str] | None = None) -> _State:
     """Install the guards in this process (idempotent). ``config`` is the run's settings,
-    embedded in the startup files verify generates."""
-    global _state
+    embedded in the startup files verify generates; ``startup_modules`` the names in
+    ``sys.modules`` when the startup hook of the run's own interpreter began."""
+    global _state, _startup_modules
     if _state is not None:
         return _state
+    if startup_modules is not None:
+        _startup_modules = frozenset(startup_modules)
     mode = str(config["mode"])
     state = _State(
         mode=mode,
@@ -1182,6 +1462,7 @@ def install(config: Mapping[str, Any]) -> _State:
     _repair_env(os.environ, putenv=True)
     sys.addaudithook(_audit_hook)
     _track_launches()
+    _let_workers_import_the_scripts_modules()
 
     import public_api_sdk
     import public_api_sdk.async_public_api_client as async_client_mod
