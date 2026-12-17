@@ -1193,7 +1193,8 @@ def _check_launch(event: str, args: tuple[Any, ...]) -> None:
         _check_public_live(env)
     argv_list = [argv] if isinstance(argv, (str, bytes, os.PathLike)) else list(argv)
     _check_command(argv_list, path, _env_items(env))
-    if event == "os.exec":  # this process becomes another program: tell the verdict why
+    if event == "os.exec":  # this process is about to become another program: tell the verdict
+        # (os.execv and os.execve record "exec_failed" after it if the exec fails)
         record({"t": "exec", "what": " ".join(_decode(a) for a in argv_list[:4])})
 
 
@@ -1256,6 +1257,24 @@ def _track_launches() -> None:
     for name in ("posix_spawn", "posix_spawnp", "fork", "forkpty"):
         wrap(name)
 
+    def wrap_exec(name: str) -> None:
+        real = getattr(os, name, None)
+        if real is None:
+            return
+
+        def exec_(*args: Any, **kwargs: Any) -> Any:
+            try:
+                return real(*args, **kwargs)
+            except OSError:
+                # The "exec" event the audit hook recorded did not happen: this process runs on.
+                record({"t": "exec_failed"})
+                raise
+
+        setattr(os, name, exec_)
+
+    for name in ("execv", "execve"):  # every os.exec* function ends in one of these
+        wrap_exec(name)
+
     # multiprocessing's spawn and forkserver start methods launch Python here, with no audit
     # event before Python 3.13: check and repair the launch, and record the worker.
     import multiprocessing.util as mp_util
@@ -1284,7 +1303,7 @@ def _import(path: str) -> Any:
 
 # Top-level modules the guards patch or rely on while the script runs. A module of the
 # script's own folder with one of these names cannot be loaded in their place (see
-# _verify_child), so verify cannot run that script.
+# drop_modules_shadowed_by), so verify cannot run that script.
 GUARD_MODULES = frozenset({
     "public_bot_migrate", "public_api_sdk", "schwab",  # the clients
     "requests", "urllib3", "httpx", "http", "urllib", "socket", "ssl",  # the HTTP layers
@@ -1297,9 +1316,127 @@ GUARD_MODULES = frozenset({
 _startup_modules: frozenset[str] | None = globals().get("_startup_modules")
 
 
-def loaded_at_startup() -> frozenset[str] | None:
-    """What was loaded before verify's startup hook ran, or None if that is not known."""
-    return _startup_modules
+def drop_modules_shadowed_by(folder: str) -> str | None:
+    """Let the script import the modules of its own ``folder``, as under ``python SCRIPT``.
+
+    verify's startup hook loads modules (the SDK, requests, and what they import) before the
+    script's folder is on ``sys.path``; under ``python SCRIPT`` a module of that folder with
+    the same name would be imported instead. Each such module verify loaded is dropped from
+    ``sys.modules``, so the script's own import finds its file; modules that already imported
+    verify's copy keep it. Where that copy matters, verify cannot run the script as
+    ``python SCRIPT`` would, and this returns the reason instead: the module is one the guards
+    rely on (``GUARD_MODULES``), or a library verify loaded took a class or function from it
+    (under ``python SCRIPT`` that library would take it from the script's file, and fail at
+    import unless the file defines it). Otherwise it returns None. Does nothing in a process
+    whose startup modules are not known (one not started with the run's own interpreter).
+    """
+    import importlib.machinery
+
+    at_startup = _startup_modules
+    if at_startup is None:
+        return None
+    started = {name.partition(".")[0] for name in at_startup}
+    loaded = {name.partition(".")[0] for name in list(sys.modules)} - started
+    try:
+        entries = os.listdir(folder)
+    except OSError:
+        return None
+    suffixes = importlib.machinery.all_suffixes()
+    candidates = {e for e in entries if e in loaded}  # packages
+    for entry in entries:
+        candidates.update(entry[: -len(s)] for s in suffixes if entry.endswith(s))
+    for name in sorted(candidates & loaded):
+        try:
+            spec = importlib.machinery.PathFinder.find_spec(name, [folder])
+        except (ImportError, ValueError):
+            continue
+        if spec is None or not spec.has_location or not spec.origin:
+            continue  # nothing importable, or a namespace package (any regular module wins)
+        module = sys.modules.get(name)
+        if getattr(getattr(module, "__spec__", None), "origin", None) in ("built-in", "frozen"):
+            continue  # imported before any folder on sys.path is searched, by any Python
+        current = getattr(module, "__file__", None)
+        if current and os.path.realpath(current) == os.path.realpath(spec.origin):
+            continue  # verify loaded this very file
+        if name in GUARD_MODULES:
+            return (
+                f"verify cannot run the script: {spec.origin} has the same name as the {name} "
+                "module, which verify's guards rely on (under `python SCRIPT` it would also "
+                f"replace {name} for the SDK and every other library). Rename it."
+            )
+        importer = _importer_of(name, module, at_startup)
+        if importer is not None:
+            library, attr = importer
+            return (
+                f"verify cannot run the script: {spec.origin} has the same name as the {name} "
+                f"module, which {library} imports {attr} from (under `python SCRIPT`, {library} "
+                f"would import {attr} from this file instead; verify loaded {library} before the "
+                "script's folder was on sys.path, so it cannot do the same). Rename it."
+            )
+        for key in [k for k in sys.modules if k == name or k.startswith(name + ".")]:
+            del sys.modules[key]
+    return None
+
+
+def _importer_of(name: str, module: Any, at_startup: frozenset[str]) -> tuple[str, str] | None:
+    """A module loaded since startup that took a class or function from ``module`` (``from
+    NAME import X``, ``from NAME import X as _X``, or ``X = NAME.X`` at import time): its
+    name and X, or None. NAME's own submodules, built-in and extension modules (such as an
+    accelerator like ``_json``) and verify's own modules are not counted."""
+    from types import BuiltinFunctionType, FunctionType
+
+    own = getattr(module, "__dict__", None) or {}
+    for holder_name, holder in list(sys.modules.items()):
+        if (
+            holder_name in at_startup
+            or holder_name.partition(".")[0] == name
+            or holder_name.startswith(("__", "public_bot_migrate.cli"))
+            or not str(getattr(holder, "__file__", None) or "").endswith((".py", ".pyc"))
+        ):
+            continue
+        namespace = getattr(holder, "__dict__", None)
+        if not isinstance(namespace, dict):
+            continue
+        for bound, value in list(namespace.items()):
+            if not isinstance(value, (type, FunctionType, BuiltinFunctionType)):
+                continue
+            attr = getattr(value, "__name__", None)
+            source = getattr(value, "__module__", None)
+            # The name it is bound to must contain the attribute's own name, which an import
+            # (with or without "as") keeps; a loop variable left at a module's last item does
+            # not.
+            if (
+                isinstance(attr, str)
+                and isinstance(bound, str)
+                and attr in bound
+                and isinstance(source, str)
+                and source.partition(".")[0] == name
+                and own.get(attr) is value
+            ):
+                return holder_name, attr
+    return None
+
+
+def _let_workers_import_the_scripts_modules() -> None:
+    """multiprocessing's spawn and forkserver start methods run the script again in a worker
+    (as ``__mp_main__``), after the worker's startup hook loaded the guards' modules. Drop
+    the modules the script's folder shadows there too, as in the script's own process; a
+    reason it cannot is recorded as a violation."""
+    import multiprocessing.spawn as mp_spawn
+
+    real_fixup = getattr(mp_spawn, "_fixup_main_from_path", None)
+    if real_fixup is None:
+        return
+
+    def fixup_main_from_path(main_path: Any) -> Any:
+        folder = os.path.dirname(os.path.realpath(main_path))
+        if folder in sys.path:  # where the script's own process put it (not under -P)
+            reason = drop_modules_shadowed_by(folder)
+            if reason:
+                _violation(reason)
+        return real_fixup(main_path)
+
+    setattr(mp_spawn, "_fixup_main_from_path", fixup_main_from_path)
 
 
 def install(config: Mapping[str, Any], startup_modules: frozenset[str] | None = None) -> _State:
@@ -1325,6 +1462,7 @@ def install(config: Mapping[str, Any], startup_modules: frozenset[str] | None = 
     _repair_env(os.environ, putenv=True)
     sys.addaudithook(_audit_hook)
     _track_launches()
+    _let_workers_import_the_scripts_modules()
 
     import public_api_sdk
     import public_api_sdk.async_public_api_client as async_client_mod

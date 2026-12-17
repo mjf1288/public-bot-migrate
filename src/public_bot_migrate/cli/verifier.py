@@ -25,9 +25,11 @@ broker, and any attempt is recorded and fails the run.
   its environment is deleted and its startup hook replaced by one that stops any Python
   process still starting from it. A watchdog process does the same if verify itself is
   killed (``kill -9``) before it could.
-* The script sees ``sys.path`` as under ``python SCRIPT``, and a module of its folder is
-  imported in place of one verify loaded first (verify cannot run a script whose folder has
-  a module named like one its guards rely on, such as ``requests.py``).
+* The script sees ``sys.path`` and an absolute ``__file__`` as under ``python SCRIPT``, and a
+  module of its folder is imported in place of one verify loaded first, in the script's
+  process and in the multiprocessing workers that run it again. verify cannot run a script
+  whose folder has a module named like one its guards rely on (such as ``requests.py``) or
+  like one a library verify loaded imports names from (such as ``json.py``).
 
 verify needs macOS or Linux; ``scan`` and ``run`` work on any platform.
 
@@ -695,7 +697,10 @@ def _verdict(
     install_failures = [e for e in events if e.get("t") in ("install_failed", "corrupt")]
     results = [e for e in events if e.get("t") == "result" and e.get("pid") == main_pid]
     result = results[-1] if results else None
-    execs = [e for e in events if e.get("t") == "exec" and e.get("pid") == main_pid]
+    # An os.exec* the script's own process went through: the last exec event not followed by
+    # an exec_failed (os.execvp, for one, tries each folder on PATH in turn).
+    execs = [e for e in events if e.get("t") in ("exec", "exec_failed") and e.get("pid") == main_pid]
+    replaced = execs[-1] if execs and execs[-1].get("t") == "exec" else None
     write_count = len(writes)
 
     error: str | None = None
@@ -711,9 +716,9 @@ def _verdict(
         error = f"verify could not guard every process: {install_failures[0].get('what')}"
     elif result is None and returncode == _INSTALL_FAILED_STATUS:
         error = "verify could not install its guards in the script's process."
-    elif result is None and execs:
+    elif result is None and replaced is not None:
         error = (
-            f"The script replaced its process with os.exec* ({execs[-1].get('what')}; exit "
+            f"The script replaced its process with os.exec* ({replaced.get('what')}; exit "
             f"status {returncode}), so verify cannot see how it ended. verify needs the script "
             "to return: for example, re-exec only when not under verify, or run the work in a "
             "subprocess."

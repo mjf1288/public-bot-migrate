@@ -1688,3 +1688,124 @@ print("ok")
 """
     out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=120)
     assert out.returncode == 0 and out.stdout.splitlines()[-1:] == ["ok"], out.stdout + out.stderr
+
+
+# Repairs after the review of the containment fixes.
+
+
+@pytest.mark.parametrize("method", ["spawn", "forkserver"])
+def test_a_worker_that_runs_the_script_again_imports_its_folders_module_too(
+    tmp_path: Path, method: str
+) -> None:
+    # spawn and forkserver workers run the script again after their own startup hook loaded
+    # the SDK, which imports the standard `secrets` module.
+    _bot(tmp_path, "ACCOUNT_ID = '5OPEN123'\n", "secrets.py")
+    res = _verify(
+        tmp_path,
+        f"""
+        import multiprocessing
+        from public_bot_migrate import easy_client
+        import secrets
+
+        def work(_):
+            return secrets.ACCOUNT_ID
+
+        if __name__ == "__main__":
+            with multiprocessing.get_context({method!r}).Pool(1) as pool:
+                assert pool.map(work, [0]) == ["5OPEN123"]
+        """,
+    )
+    assert res.passed, res.error
+
+
+def test_a_module_of_the_scripts_folder_a_library_imports_from_fails(tmp_path: Path) -> None:
+    # Under `python bot.py` this json.py replaces the standard module for requests too, and
+    # `from json import JSONDecodeError` fails at import: verify must not pass it.
+    _bot(tmp_path, "X = 42\n", "json.py")
+    marker = tmp_path / "ran"
+    res = _verify(
+        tmp_path,
+        f"""
+        open({str(marker)!r}, "w").write("ran")
+        from public_bot_migrate import easy_client
+        import json
+        assert json.X == 42
+        """,
+    )
+    error = res.error or ""
+    assert not res.passed and "json.py" in error and "imports" in error and "Rename it" in error, (
+        error
+    )
+    assert not marker.exists(), "the script ran"
+
+
+@pytest.mark.skipif(sys.version_info < (3, 11), reason="PYTHONSAFEPATH is new in Python 3.11")
+def test_under_pythonsafepath_the_scripts_folder_shadows_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _bot(tmp_path, "X = 42\n", "json.py")  # not on sys.path, as under `python -P bot.py`
+    monkeypatch.setenv("PYTHONSAFEPATH", "1")
+    res = _verify(
+        tmp_path,
+        """
+        import json, os, sys
+        assert sys.flags.safe_path and os.path.dirname(os.path.realpath(__file__)) not in sys.path
+        assert json.loads("[1]") == [1], json.__file__
+        """,
+    )
+    assert res.passed, res.error
+
+
+def test_the_scripts_file_is_absolute_as_under_python_script(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "bots").mkdir()
+    _bot(
+        tmp_path / "bots",
+        """
+        import os, sys
+        assert __file__ == os.path.join(os.getcwd(), "bots/bot.py"), __file__
+        assert os.path.abspath(sys.argv[0]) == __file__, sys.argv
+        os.chdir("/")
+        assert os.path.isfile(__file__), "lost its own file after chdir"
+        """,
+    )
+    monkeypatch.chdir(tmp_path)
+    res = verify_script(Path("bots") / "bot.py", timeout=60)
+    assert res.passed, res.error
+
+
+def test_the_verdict_comes_from_the_scripts_own_process() -> None:
+    from public_bot_migrate.cli.verifier import _verdict
+
+    main, forked = 4242, 4343
+    crash = {"t": "result", "pid": main, "error": "RuntimeError: strategy crashed"}
+    clean = {"t": "result", "pid": forked, "error": None}
+    res = _verdict("bot.py", "mock", [crash, clean], 0, False, 60.0, main_pid=main)
+    assert not res.passed and res.error == "RuntimeError: strategy crashed", res.error
+    res = _verdict("bot.py", "mock", [clean], 0, False, 60.0, main_pid=main)
+    assert not res.passed and "without returning control" in (res.error or ""), res.error
+
+    exec_ = {"t": "exec", "pid": main, "what": "python bot.py"}
+    failed = {"t": "exec_failed", "pid": main}
+    res = _verdict("bot.py", "mock", [exec_, failed], 3, False, 60.0, main_pid=main)
+    assert "without returning control" in (res.error or ""), res.error
+    res = _verdict("bot.py", "mock", [exec_, failed, exec_], 0, False, 60.0, main_pid=main)
+    assert "replaced its process with os.exec" in (res.error or ""), res.error
+
+
+def test_a_failed_exec_is_not_reported_as_a_replaced_process(tmp_path: Path) -> None:
+    res = _verify(
+        tmp_path,
+        """
+        import os
+        try:
+            os.execvp("no-such-program-for-verify", ["no-such-program-for-verify"])
+        except OSError:
+            pass
+        os._exit(3)
+        """,
+    )
+    error = res.error or ""
+    assert not res.passed and "without returning control" in error, error
+    assert "replaced its process" not in error, error
