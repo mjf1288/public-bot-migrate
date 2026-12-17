@@ -13,7 +13,7 @@ from public_bot_migrate.guard.config import GuardConfig
 
 
 def test_compat_client_full_options_workflow() -> None:
-    sdk = MockPublicSdkClient()
+    sdk = MockPublicSdkClient(today=dt.date(2026, 12, 17))  # the day the clock and orders use
     c = SchwabCompatClient(
         sdk,
         default_account_id=sdk.account_id,
