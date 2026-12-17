@@ -9,7 +9,9 @@ All Public-specific order rules live here, so every source broker gets them for 
 * AM-settled SPX/NDX option roots are listed as PM-settled SPXW/NDXP;
 * limit prices are sent in whole cents. The SDK would round half-up, which can make a
   debit dearer or turn a sub-cent spread into 0.00, so the builder rounds first, in the
-  trader's favour (buys and debits down, sells and credits up), and then refuses zero.
+  trader's favour (buys and debits down, sells and credits up), and then refuses zero;
+* share quantities are sent to 5 decimal places. The SDK would round half-up, so the builder
+  rounds down first (it never trades more shares than asked) and refuses zero.
 """
 
 from __future__ import annotations
@@ -175,6 +177,31 @@ def _to_cents(price: Decimal, *, round_up: bool, what: str, warns: list[str]) ->
     return rounded
 
 
+_SHARE_STEP = Decimal("0.00001")
+
+
+def _share_quantity(quantity: Decimal, warns: list[str]) -> Decimal:
+    """Cut a share quantity to the 5 decimal places Public takes, never trading more than asked.
+
+    The SDK would round half-up, which can sell more shares than held or send 0.00000.
+    """
+    try:
+        cut = quantity.quantize(_SHARE_STEP, rounding=ROUND_DOWN)
+    except InvalidOperation as exc:  # more digits than Decimal's context holds
+        raise UnsupportedOrderError(f"Share quantity {quantity} is too large.") from exc
+    if cut == 0:
+        raise UnsupportedOrderError(
+            f"Share quantity {quantity} is zero once cut to 5 decimal places.",
+            hint="Use a quantity of at least 0.00001 shares.",
+        )
+    if cut != quantity:
+        warns.append(
+            f"Share quantity {quantity} rounded down to {cut}: Public takes at most 5 decimal "
+            "places, and the kit rounds down so it never trades more than asked."
+        )
+    return cut
+
+
 def _whole(value: Decimal, what: str) -> int:
     if value != value.to_integral_value():
         raise UnsupportedOrderError(f"{what} must be a whole number, got {value}.")
@@ -240,9 +267,11 @@ def _build_single_leg(
             type=InstrumentType.OPTION,
         )
         session = None
+        quantity = leg.quantity  # whole contracts (enforced by LegIntent)
     else:
         instrument = OrderInstrument(symbol=leg.underlying, type=InstrumentType.EQUITY)
         session = _SESSIONS.get(intent.session) if intent.session else None
+        quantity = _share_quantity(leg.quantity, warns)
 
     order_type = _SINGLE_TYPES[intent.price_type]
     limit_price = intent.limit_price
@@ -272,7 +301,7 @@ def _build_single_leg(
         order_side=side,
         order_type=order_type,
         expiration=expiration,
-        quantity=leg.quantity,
+        quantity=quantity,
         limit_price=limit_price,
         stop_price=stop_price,
         open_close_indicator=open_close,
@@ -283,7 +312,7 @@ def _build_single_leg(
         order_side=side,
         order_type=order_type,
         expiration=expiration,
-        quantity=leg.quantity,
+        quantity=quantity,
         limit_price=limit_price,
         stop_price=stop_price,
         open_close_indicator=open_close,
@@ -338,7 +367,11 @@ def _build_multi_leg(
             hint="Submit additional equity legs as separate single-leg orders.",
         )
 
-    qtys = [_whole(leg.quantity, "Multi-leg leg quantity") for leg in intent.legs]
+    qtys = [
+        _whole(leg.quantity if leg.is_option else _share_quantity(leg.quantity, warns),
+               "Multi-leg leg quantity")
+        for leg in intent.legs
+    ]
     spread_qty = math.gcd(*qtys)
     pub_legs: list[OrderLegRequest] = []
     for leg, qty in zip(intent.legs, qtys):

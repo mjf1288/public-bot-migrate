@@ -65,7 +65,8 @@ _SESSIONS = {
 _SINGLE_BLOCK_SESSIONS = {"AM": "pre-market only", "PM": "after-hours only"}
 
 # Order terms Public has no equivalent for. Dropping them would send a different order: an
-# ALL_OR_NONE order could partly fill, a trailing or linked stop would become a fixed one.
+# ALL_OR_NONE order could partly fill, a trailing or linked stop would become a fixed one, a
+# scheduled order (releaseTime) would go out at once, and a chosen tax lot method would be lost.
 _UNSUPPORTED_FIELDS = (
     "specialInstruction",
     "priceLinkBasis",
@@ -74,6 +75,117 @@ _UNSUPPORTED_FIELDS = (
     "stopPriceLinkType",
     "stopPriceOffset",
     "activationPrice",
+    "releaseTime",
+    "taxLotMethod",
+)
+
+# Routing requests. Public routes orders itself, so only AUTO (the broker chooses) is accepted.
+# schwab-py's builders never set these.
+_ROUTING_FIELDS = ("destinationLinkName", "requestedDestination")
+
+# Top-level keys that define the order: parse_schwab_order reads or checks every one of them.
+_ORDER_FIELDS = frozenset(
+    {
+        "session",
+        "duration",
+        "orderType",
+        "cancelTime",
+        "complexOrderStrategyType",
+        "quantity",
+        "price",
+        "stopPrice",
+        "stopType",
+        "orderLegCollection",
+        "orderStrategyType",
+        "childOrderStrategies",
+        *_ROUTING_FIELDS,
+        *_UNSUPPORTED_FIELDS,
+    }
+)
+
+# Top-level keys that report on an order instead of defining it, from Schwab's get_order JSON
+# and the kit's own read-back (averagePrice, dryRun, replacedBy). A bot that reads an order back
+# and places or replaces it sends them along, so they are accepted and ignored.
+_READ_BACK_FIELDS = frozenset(
+    {
+        "orderId",
+        "status",
+        "statusDescription",
+        "filledQuantity",
+        "remainingQuantity",
+        "averagePrice",
+        "enteredTime",
+        "closeTime",
+        "cancelable",
+        "editable",
+        "tag",
+        "accountNumber",
+        "orderActivityCollection",
+        "replacingOrderCollection",
+        "dryRun",
+        "replacedBy",
+    }
+)
+
+# Leg terms Public has no equivalent for (both are mutual fund terms).
+_UNSUPPORTED_LEG_FIELDS = ("divCapGains", "toSymbol")
+
+# Leg keys that define the leg; legId only numbers it in a read-back and is ignored.
+_LEG_FIELDS = frozenset(
+    {
+        "instruction",
+        "instrument",
+        "quantity",
+        "quantityType",
+        "positionEffect",
+        "orderLegType",
+        *_UNSUPPORTED_LEG_FIELDS,
+    }
+)
+_LEG_READ_BACK_FIELDS = frozenset({"legId"})
+
+# Asset types the kit can place on Public. COLLECTIVE_INVESTMENT is how Schwab reports ETFs;
+# Public trades them as equities.
+_EQUITY_ASSET_TYPES = frozenset({"EQUITY", "COLLECTIVE_INVESTMENT"})
+_ASSET_TYPES = _EQUITY_ASSET_TYPES | {"OPTION"}
+
+# Schwab positionEffect values. AUTOMATIC leaves it to the broker, so it agrees with any
+# instruction. A plain BUY opens a position and a plain SELL closes one (SELL_SHORT and
+# BUY_TO_COVER are the other way round).
+_POSITION_EFFECTS: dict[str, PositionEffect | None] = {
+    "OPENING": PositionEffect.OPEN,
+    "CLOSING": PositionEffect.CLOSE,
+    "AUTOMATIC": None,
+}
+_PLAIN_EFFECT = {Side.BUY: PositionEffect.OPEN, Side.SELL: PositionEffect.CLOSE}
+
+# complexOrderStrategyType is not sent to Public: the legs define the order. A label that
+# disagrees with the number of legs means part of the order is missing (half an iron condor is a
+# vertical), so it is refused. NONE fits any order; the other open-ended labels need 2+ legs.
+_COMPLEX_LEG_COUNTS: dict[str, frozenset[int]] = {
+    "COVERED": frozenset({2}),
+    "VERTICAL": frozenset({2}),
+    "BACK_RATIO": frozenset({2}),
+    "CALENDAR": frozenset({2}),
+    "DIAGONAL": frozenset({2}),
+    "STRADDLE": frozenset({2}),
+    "STRANGLE": frozenset({2}),
+    "BUTTERFLY": frozenset({3, 4}),
+    "COLLAR_WITH_STOCK": frozenset({3}),
+    "CONDOR": frozenset({4}),
+    "IRON_CONDOR": frozenset({4}),
+    "VERTICAL_ROLL": frozenset({4}),
+    "DOUBLE_DIAGONAL": frozenset({4}),
+}
+_COMPLEX_MULTI_LEG = frozenset(
+    {
+        "COLLAR_SYNTHETIC",
+        "UNBALANCED_BUTTERFLY",
+        "UNBALANCED_CONDOR",
+        "UNBALANCED_IRON_CONDOR",
+        "UNBALANCED_VERTICAL_ROLL",
+        "CUSTOM",
+    }
 )
 
 
@@ -169,6 +281,23 @@ def _session(raw: Any) -> Session | None:
     return _SESSIONS[name]
 
 
+def _check_known_fields(
+    fields: dict[Any, Any], known: frozenset[str], ignored: frozenset[str], where: str
+) -> None:
+    """Refuse a key that is neither parsed nor known to leave the order unchanged.
+
+    An unknown key with no value (None, "", an empty list or dict) carries no term and passes.
+    """
+    for key, value in fields.items():
+        if key in known or key in ignored or not _is_set(value):
+            continue
+        raise UnsupportedOrderError(
+            f"Unknown Schwab order field {where}{key!r}: the kit cannot carry it to Public, and "
+            "dropping it could change the order.",
+            hint=f"Public cannot express it; remove {key} if it does not change the order.",
+        )
+
+
 def _check_unsupported_terms(spec: dict[str, Any]) -> None:
     if _is_set(spec.get("childOrderStrategies")):
         raise UnsupportedOrderError(
@@ -191,17 +320,75 @@ def _check_unsupported_terms(spec: dict[str, Any]) -> None:
             f"Schwab stopType={stop_type!r} has no Public equivalent (Public stops are STANDARD).",
             hint="Use StopType.STANDARD or leave stopType unset.",
         )
+    for name in _ROUTING_FIELDS:
+        if _enum_str(spec.get(name)) not in ("", "AUTO"):
+            raise UnsupportedOrderError(
+                f"Schwab {name}={spec[name]!r} asks for a routing destination: Public routes "
+                "orders itself.",
+                hint=f"Remove {name} from the order (or set it to AUTO).",
+            )
+    _check_known_fields(spec, _ORDER_FIELDS, _READ_BACK_FIELDS, "")
 
 
-def _parse_leg(leg: Any) -> LegIntent:
+def _asset_type(raw: Any, field_name: str) -> str:
+    name = _enum_str(raw)
+    if name and name not in _ASSET_TYPES:
+        raise UnsupportedOrderError(
+            f"Schwab {field_name} {name} is not supported: the kit places equities, ETFs and "
+            "options only.",
+            hint=(
+                "Use EQUITY, COLLECTIVE_INVESTMENT (ETF) or OPTION legs. Place other assets "
+                "through the Public SDK or app."
+            ),
+        )
+    return name
+
+
+def _check_position_effect(raw: Any, instruction: str, side: Side, effect: PositionEffect | None) -> None:
+    """Refuse a positionEffect that contradicts the instruction. It is checked, never applied."""
+    if not _is_set(raw):
+        return
+    name = _enum_str(raw)
+    if name not in _POSITION_EFFECTS:
+        raise UnsupportedOrderError(
+            f"Unsupported Schwab positionEffect: {raw!r}.",
+            hint="Use OPENING, CLOSING or AUTOMATIC, or leave positionEffect out.",
+        )
+    stated = _POSITION_EFFECTS[name]
+    if stated is not None and stated is not (effect or _PLAIN_EFFECT[side]):
+        raise UnsupportedOrderError(
+            f"Schwab positionEffect {name} contradicts instruction {instruction}.",
+            hint=(
+                "Say it with the instruction (SELL_SHORT or BUY_TO_COVER for shares, "
+                "*_TO_OPEN or *_TO_CLOSE for options), or leave positionEffect out."
+            ),
+        )
+
+
+def _parse_leg(leg: Any, index: int) -> LegIntent:
     if not isinstance(leg, dict):
         raise UnsupportedOrderError(
             f"Each orderLegCollection entry must be an object, got {type(leg).__name__}."
+        )
+    _check_known_fields(leg, _LEG_FIELDS, _LEG_READ_BACK_FIELDS, f"orderLegCollection[{index}].")
+    for name in _UNSUPPORTED_LEG_FIELDS:
+        if _is_set(leg.get(name)):
+            raise UnsupportedOrderError(
+                f"Schwab order leg {name}={leg[name]!r} has no Public equivalent.",
+                hint=f"Remove {name} from the leg.",
+            )
+    quantity_type = _enum_str(leg.get("quantityType"))
+    if quantity_type not in ("", "SHARES"):
+        raise UnsupportedOrderError(
+            f"Schwab quantityType={quantity_type!r} has no Public equivalent: the kit would send "
+            "the quantity as a number of shares.",
+            hint="Give the quantity as a number of shares or contracts and leave quantityType out.",
         )
     instruction = _enum_str(leg.get("instruction"))
     if instruction not in _INSTRUCTIONS:
         raise UnsupportedOrderError(f"Unsupported Schwab instruction: {instruction!r}")
     side, effect = _INSTRUCTIONS[instruction]
+    _check_position_effect(leg.get("positionEffect"), instruction, side, effect)
 
     inst = leg.get("instrument")
     if inst is None:
@@ -218,10 +405,27 @@ def _parse_leg(leg: Any) -> LegIntent:
             f"Schwab order leg instrument symbol must be a string, got {symbol!r}."
         )
     raw_symbol = symbol.strip()
-    asset_type = _enum_str(inst.get("assetType"))
+    instrument_type = _asset_type(inst.get("assetType"), "assetType")
+    leg_type = _asset_type(leg.get("orderLegType"), "orderLegType")
+    if instrument_type and leg_type and (instrument_type == "OPTION") != (leg_type == "OPTION"):
+        raise UnsupportedOrderError(
+            f"Schwab order leg says orderLegType {leg_type} but instrument assetType "
+            f"{instrument_type}.",
+            hint="Make orderLegType and the instrument's assetType agree, or leave orderLegType out.",
+        )
+    asset_type = instrument_type or leg_type
+    # No ticker has the shape of an option symbol, so an equity leg with one is a mistake that
+    # would otherwise go out as an equity order for the option symbol.
+    if asset_type in _EQUITY_ASSET_TYPES and is_option_symbol(raw_symbol):
+        source = "instrument assetType" if instrument_type else "orderLegType"
+        raise UnsupportedOrderError(
+            f"Schwab order leg says {source} {asset_type} but its symbol {raw_symbol!r} is an "
+            "option symbol.",
+            hint="Use assetType OPTION (and orderLegType OPTION, if set) for an option leg.",
+        )
     qty = _decimal(leg.get("quantity"), "quantity")
 
-    if asset_type == "OPTION" or (asset_type in {"", "OPTION"} and is_option_symbol(raw_symbol)):
+    if asset_type == "OPTION" or (not asset_type and is_option_symbol(raw_symbol)):
         return LegIntent(
             asset=AssetKind.OPTION,
             side=side,
@@ -238,12 +442,74 @@ def _parse_leg(leg: Any) -> LegIntent:
     )
 
 
+def _check_complex_strategy(raw: Any, legs: tuple[LegIntent, ...]) -> None:
+    name = _enum_str(raw)
+    if name in ("", "NONE"):
+        return
+    if name in _COMPLEX_LEG_COUNTS:
+        counts = _COMPLEX_LEG_COUNTS[name]
+        if len(legs) in counts:
+            return
+        wanted = " or ".join(str(n) for n in sorted(counts))
+    elif name in _COMPLEX_MULTI_LEG:
+        if len(legs) >= 2:
+            return
+        wanted = "2 or more"
+    else:
+        raise UnsupportedOrderError(
+            f"Unsupported Schwab complexOrderStrategyType: {raw!r}.",
+            hint="Use a multi-leg strategy such as VERTICAL or CUSTOM, or leave it out.",
+        )
+    raise UnsupportedOrderError(
+        f"Schwab complexOrderStrategyType {name} needs {wanted} legs, but the order has "
+        f"{len(legs)}.",
+        hint="Add the missing legs, or set complexOrderStrategyType to match the legs.",
+    )
+
+
+def _check_order_quantity(raw: Any, legs: tuple[LegIntent, ...]) -> None:
+    """Refuse a top-level quantity that contradicts the legs, whose quantities are what is sent.
+
+    A single-leg order's quantity must equal the leg's. A multi-leg order's quantity is the
+    number of spreads (schwab-py's vertical builders set it to the leg quantity), so it must
+    divide every leg quantity.
+    """
+    if raw is None or raw == "":
+        return
+    quantity = _decimal(raw, "quantity")
+    if len(legs) == 1:
+        consistent = quantity == legs[0].quantity
+    else:
+        try:
+            consistent = quantity > 0 and all(leg.quantity % quantity == 0 for leg in legs)
+        except InvalidOperation:  # the quotient has more digits than Decimal's context holds
+            consistent = False
+    if not consistent:
+        leg_quantities = ", ".join(str(leg.quantity) for leg in legs)
+        raise UnsupportedOrderError(
+            f"Schwab order quantity {quantity} does not match the leg quantities "
+            f"({leg_quantities}): the kit sends the leg quantities.",
+            hint=(
+                "Give each leg its full quantity. Set the order quantity to the leg quantity "
+                "(single leg) or the number of spreads, or leave it out."
+            ),
+        )
+
+
 def parse_schwab_order(order_spec: Any) -> OrderIntent:
     """Parse a schwab-py OrderBuilder (or its dict) into an OrderIntent.
 
-    A term the kit cannot carry to Public raises UnsupportedOrderError instead of being
-    dropped: attached childOrderStrategies, specialInstruction, price links, activationPrice,
-    a non-standard stopType, the AM / PM sessions and any unknown session.
+    Every key must be one the kit parses or one known not to change the order. Read-back keys
+    (orderId, status, filledQuantity, enteredTime, dryRun, legId, ...) are ignored, so an order
+    read back with get_order can be placed or replaced. Anything else raises
+    UnsupportedOrderError instead of being dropped: an unknown key, attached
+    childOrderStrategies, specialInstruction, price links, activationPrice, releaseTime,
+    taxLotMethod, a non-standard stopType, a routing destination other than AUTO, the AM / PM
+    sessions and any unknown session. On a leg: divCapGains, toSymbol, a quantityType other
+    than SHARES, an asset type other than EQUITY, COLLECTIVE_INVESTMENT (ETF) or OPTION, an
+    orderLegType that disagrees with assetType, an equity or ETF leg whose symbol is an option
+    symbol, and a positionEffect that contradicts the instruction. A top-level quantity or a
+    complexOrderStrategyType that disagrees with the legs is refused too.
     """
     spec = _extract_spec(order_spec)
 
@@ -265,7 +531,9 @@ def parse_schwab_order(order_spec: Any) -> OrderIntent:
         )
     if not raw_legs:
         raise UnsupportedOrderError("Schwab order spec contains no legs in orderLegCollection.")
-    legs = tuple(_parse_leg(leg) for leg in raw_legs)
+    legs = tuple(_parse_leg(leg, i) for i, leg in enumerate(raw_legs))
+    _check_complex_strategy(spec.get("complexOrderStrategyType"), legs)
+    _check_order_quantity(spec.get("quantity"), legs)
 
     raw_type = _enum_str(spec.get("orderType"), "LIMIT")
     if len(legs) == 1:
