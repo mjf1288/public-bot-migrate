@@ -3,6 +3,7 @@
 import datetime as dt
 import warnings
 from decimal import Decimal
+from zoneinfo import ZoneInfo
 
 import pytest
 from public_api_sdk import MultilegOrderRequest, OrderRequest, TimeInForce
@@ -19,6 +20,7 @@ from public_bot_migrate.intent import (
     Session,
     Side,
 )
+from public_bot_migrate.translate.orders import translate_schwab_order
 from public_bot_migrate.translate.public import build_public_order, gtc_to_gtd_expiration
 from public_bot_migrate.translate.schwab import parse_schwab_order
 from public_bot_migrate.translate.symbols import parse_option_symbol
@@ -257,11 +259,26 @@ def test_cancel_time_without_offset_or_unparseable_is_unsupported(cancel_time: s
 
 
 def test_gtc_without_cancel_time_still_maps_to_60_days() -> None:
+    # The builders get a fixed clock: 15:00 UTC today, a morning in New York, so the New York
+    # date is today's. It is today and not a literal date because the builder refuses an
+    # expiry that the wall clock says is past, as Public does.
+    now = dt.datetime.now(dt.timezone.utc).replace(hour=15, minute=0, second=0, microsecond=0)
+    expected = dt.datetime.combine(
+        now.date() + dt.timedelta(days=60), dt.time(16, 0), tzinfo=ZoneInfo("America/New_York")
+    )
     spec = bull_put_vertical_open("SPY   261217P00710000", "SPY   261217P00713000", 1, "0.25")
     built = spec.build()
     built["duration"] = "GOOD_TILL_CANCEL"
     intent = parse_schwab_order(built)
     assert (intent.duration, intent.good_till) == (Duration.GTC, None)
+    with pytest.warns(UserWarning, match="GTC mapped to Public GTD"):
+        from_intent = build_public_order(intent, now_utc=now)
+    with pytest.warns(UserWarning, match="GTC mapped to Public GTD"):
+        from_schwab = translate_schwab_order(built, now_utc=now)
+    for t in (from_intent, from_schwab):
+        for request in (t.order_request, t.preflight_request):
+            assert request.expiration.time_in_force is TimeInForce.GTD
+            assert request.expiration.expiration_time == expected
 
 
 # --- GTC -> GTD ---
