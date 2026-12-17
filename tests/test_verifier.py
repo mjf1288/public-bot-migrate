@@ -983,18 +983,23 @@ def test_live_preflight_setting_api_endpoint_reaches_the_real_client(
     ],
 )
 def test_mock_run_never_sends_a_request_to_public(tmp_path: Path, call: str) -> None:
-    # Nothing reaches the network: the guard raises before any connection is made.
+    # Nothing reaches the network: the guard raises before any connection is made. The
+    # TRIPWIRE (defined below) stops a connection attempt if the guard ever stops doing so.
     res = _verify(
         tmp_path,
-        f"""
-        import httpx, requests
-        try:
-            {call}
-        except Exception as exc:
-            print("blocked:", type(exc).__name__)
-        """,
+        TRIPWIRE
+        + textwrap.dedent(
+            f"""
+            import httpx, requests
+            try:
+                {call}
+            except Exception as exc:
+                print("blocked:", type(exc).__name__, exc)
+            """
+        ),
     )
-    assert not res.passed and "HTTP" in (res.error or ""), res.error
+    error = res.error or ""
+    assert not res.passed and "HTTP" in error and "TRIPWIRE" not in error, error
 
 
 # --- Fourth review: HTTP guards below the client ---
@@ -1290,14 +1295,21 @@ def test_run_environment_is_deleted_and_its_startup_hook_stops_python(tmp_path: 
     assert "this run has ended" in hook and "_exit(97)" in hook
 
 
-def test_old_runs_are_pruned_but_a_run_still_going_is_kept(tmp_path: Path) -> None:
+def test_old_runs_are_pruned_but_a_run_still_going_is_kept(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     import fcntl
     import os
     import tempfile
     import time
 
-    base = Path(tempfile.gettempdir()) / f"public-bot-migrate-verify-{os.getuid()}"
-    base.mkdir(mode=0o700, exist_ok=True)
+    from public_bot_migrate.cli import verifier
+
+    # A runs folder of this test's own, so test runs that overlap (and real verify runs)
+    # never share the fixture folders below.
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    base = verifier._runs_base()
+    assert base.parent == tmp_path, base
     old, going = base / "run-test-old", base / "run-test-going"
     for folder in (old, going):
         (folder / "boot").mkdir(parents=True, exist_ok=True)
@@ -1312,10 +1324,6 @@ def test_old_runs_are_pruned_but_a_run_still_going_is_kept(tmp_path: Path) -> No
         assert not old.exists() and going.exists()
     finally:
         os.close(lock)
-        import shutil
-
-        shutil.rmtree(going, ignore_errors=True)
-        shutil.rmtree(old, ignore_errors=True)
 
 
 @pytest.mark.parametrize("sig", ["SIGTERM", "SIGINT"])
