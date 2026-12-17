@@ -204,8 +204,8 @@ class _State:
     real_client_factory: str | None = None
     proxies: list[Any] = field(default_factory=list)
     mocks: list[Any] = field(default_factory=list)
-    clients: dict[Any, tuple[Any, Any]] = field(default_factory=dict)  # (auth, wrapped client)
-    books: dict[Any, tuple[Any, Any]] = field(default_factory=dict)  # (auth, dry-run order book)
+    # (auth, config, wrapped client): the cache keeps both alive, so their ids are never reused
+    clients: dict[Any, tuple[Any, Any, Any]] = field(default_factory=dict)
     wrapped: dict[int, Any] = field(default_factory=dict)
     real_client_cls: Any = None
 
@@ -684,11 +684,10 @@ def _check_http(method: object, host: object, target: object) -> None:
     if st is None or not is_public_host(host):
         return
     verb = _text(method).upper()
+    if not (verb in _READ_METHODS or (verb == "POST" and is_safe_post(target))):
+        raise _blocked_http(verb, target)  # a write, in either mode: counted as one
     if st.mode == "mock":
         raise _blocked_http(verb, target, kind="violation", why=_MOCK_NO_NETWORK)
-    if verb in _READ_METHODS or (verb == "POST" and is_safe_post(target)):
-        return
-    raise _blocked_http(verb, target)
 
 
 def _guard_session(transport: Any, session: Any) -> None:
@@ -1705,37 +1704,25 @@ def install(config: Mapping[str, Any], startup_modules: frozenset[str] | None = 
         return (login, getattr(cfg, "default_account_number", None), getattr(cfg, "base_url", None))
 
     def shared_inner(*args: Any, **kwargs: Any) -> Any:
-        """The wrapped client that the clients of a login, account and base URL share until
-        one of them changes a setting of its own (see _own_inner), built once."""
+        """The wrapped client shared by the clients of one login, account, base URL and
+        config object, built once. A client built with a config object of its own gets its
+        own wrapped client, so a change made in place through one client's config never
+        reaches another (the cache keeps the auth and config alive, so their ids are never
+        reused)."""
         auth = auth_of(*args, **kwargs)
-        key = identity(auth, config_of(*args, **kwargs))
+        cfg = config_of(*args, **kwargs)
+        key = (*identity(auth, cfg), id(cfg))
         entry = state.clients.get(key)
         if entry is None:
-            entry = state.clients[key] = (auth, inner_for(*args, **kwargs))
-        return entry[1]
-
-    def shared_state(proxy: Any, name: str) -> Any:
-        """The dry-run order book of the proxy's login, default account and base URL (taken
-        from its config when a guard first asks for it), or None for other bookkeeping.
-
-        Every order is dry-run under verify, so this book stands in for the orders Public
-        holds, which every client of the account sees: an order placed through one client
-        can be read, replaced or cancelled through another. Everything else (the rate limit,
-        say) stays per client object."""
-        st = _pstate(proxy)
-        if name != engine_mod._BOOK_ATTR or st.auth is None or _pre_init(st):
-            return None
-        key = identity(st.auth, getattr(_inner_of(proxy), "config", None))
-        entry = state.books.get(key)
-        if entry is None:
-            entry = state.books[key] = (st.auth, {})
-        return entry[1]
+            entry = state.clients[key] = (auth, cfg, inner_for(*args, **kwargs))
+        return entry[2]
 
     def new_client(*args: Any, **kwargs: Any) -> Any:
         """Each PublicApiClient(...) call is its own client object, as in production: its
-        settings, guard bookkeeping and the bot's attributes are its own. Clients of one
-        login, account and base URL share the wrapped client until one changes a setting
-        (see _own_inner), and the dry-run order book (see shared_state)."""
+        settings, guard bookkeeping (the dry-run order book, the rate limit, the replace
+        registry) and the bot's attributes are its own, as in a real dry run. Clients of one
+        login, account, base URL and config object share the wrapped client until one
+        changes a setting (see _own_inner)."""
         return _new_proxy(
             public_client_cls,
             shared_inner(*args, **kwargs),
@@ -1753,7 +1740,6 @@ def install(config: Mapping[str, Any], startup_modules: frozenset[str] | None = 
         forwarded=_REAL_INSTANCE_ATTRS,
         set_by_init=_REAL_INSTANCE_ATTRS,
         on_init=subclass_built,
-        shared_state=shared_state,
     )
 
     def own_mock(*args: Any, **kwargs: Any) -> Any:

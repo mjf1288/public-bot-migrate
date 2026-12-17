@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import argparse
-import runpy
 import signal
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any
@@ -48,6 +48,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Run a migrated script (dry-run by default; set PUBLIC_LIVE=1 for live execution).",
     )
     p_run.add_argument("script", type=Path, help="Python script to execute.")
+    p_run.add_argument("args", nargs=argparse.REMAINDER, help="Arguments passed to the script.")
 
     return parser
 
@@ -96,8 +97,9 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if res.passed else 1
 
     if args.command == "run":
-        runpy.run_path(str(args.script), run_name="__main__")
-        return 0
+        # Exactly `python SCRIPT ARGS...` with this interpreter: the script's folder first on
+        # sys.path and sys.argv as the script expects, as under verify.
+        return subprocess.call([sys.executable, str(args.script), *args.args])
 
     return 2
 

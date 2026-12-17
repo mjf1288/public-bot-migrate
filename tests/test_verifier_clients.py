@@ -366,9 +366,11 @@ def test_each_client_call_is_its_own_object_sharing_only_the_broker(tmp_path: Pa
         from public_bot_migrate import ExecutionGuard, GuardConfig, easy_client
 
 
+        CFG = PublicApiClientConfiguration(default_account_number="A-1")
+
+
         def make():
-            return PublicApiClient(ApiKeyAuthConfig(api_secret_key="k"),
-                                   config=PublicApiClientConfiguration(default_account_number="A-1"))
+            return PublicApiClient(ApiKeyAuthConfig(api_secret_key="k"), config=CFG)
 
 
         first, second = make(), make()
@@ -380,7 +382,7 @@ def test_each_client_call_is_its_own_object_sharing_only_the_broker(tmp_path: Pa
             for _ in range(3):
                 guard.submit_native_order(*spread())
         a, b = easy_client(account_id="A-1"), easy_client(account_id="A-1")
-        assert a.sdk is not b.sdk and a.sdk._inner is b.sdk._inner
+        assert a.sdk is not b.sdk and a.sdk._inner is not b.sdk._inner  # each built its own config
         """,
         spread=True,
     )
@@ -434,7 +436,9 @@ def test_a_setting_changed_on_one_client_stays_on_that_client(
     assert res.passed, res.error
 
 
-def test_clients_of_one_account_see_each_others_dry_run_orders(tmp_path: Path) -> None:
+def test_each_client_keeps_its_own_dry_run_orders_as_in_a_real_dry_run(tmp_path: Path) -> None:
+    # Outside verify a dry-run order lives in the book of the SDK client object it was placed
+    # through; Public never sees it. verify must not let another client find it either.
     res = _run(
         tmp_path,
         """
@@ -443,27 +447,26 @@ def test_clients_of_one_account_see_each_others_dry_run_orders(tmp_path: Path) -
         from public_bot_migrate import ExecutionGuard, GuardConfig
 
 
-        def guard(account=None, later=None):
-            client = PublicApiClient(ApiKeyAuthConfig(api_secret_key="k"),
-                                     config=C(default_account_number=account))
-            if later:
-                client.config = C(default_account_number=later)
-            return ExecutionGuard(client, GuardConfig(max_orders_per_minute=1))
+        def client(account="A-1"):
+            cfg = C(default_account_number=account)
+            return PublicApiClient(ApiKeyAuthConfig(api_secret_key="k"), config=cfg)
 
 
-        trader, monitor = guard("A-1"), guard("A-1")
+        shared = client()
+        trader = ExecutionGuard(shared, GuardConfig(max_orders_per_minute=1))
         order, preflight = spread()
         trader.submit_native_order(order, preflight)
-        for reader in (monitor, guard(later="A-1")):  # as at Public: the account's orders
-            status = reader.get_order(order.order_id).status
-            assert getattr(status, "value", status) == "NEW", status
-        for other in (guard("B-2"), guard(later="B-2")):  # another account: not there
+        same_client = ExecutionGuard(shared, GuardConfig())  # guards on one client share its book
+        status = same_client.get_order(order.order_id).status
+        assert getattr(status, "value", status) == "NEW", status
+        for other in (client(), client("B-2")):
             try:
-                other.get_order(order.order_id)
+                ExecutionGuard(other, GuardConfig()).get_order(order.order_id)
             except NotFoundError:
                 pass
             else:
-                raise AssertionError("another account's client saw the order")
+                raise AssertionError("another client object saw a dry-run order")
+        monitor = ExecutionGuard(client(), GuardConfig(max_orders_per_minute=1))
         monitor.submit_native_order(*spread())  # each client keeps its own rate limit
         """,
         spread=True,
@@ -824,3 +827,21 @@ def test_mock_today_is_new_york_today_and_expirations_follow_it(
     client = SchwabCompatClient(mock, default_account_id=mock.account_id, guard_config=GuardConfig())
     chain = client.get_option_chain("SPY", from_date=saturday, to_date=dt.date(2027, 2, 16)).json()
     assert sorted(chain["putExpDateMap"]) == ["2027-02-13:0", "2027-02-15:2", "2027-02-16:3"]
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        "import requests; requests.post('https://api.public.com/userapigateway/trading/A1/order', json={})",
+        "import httpx; httpx.delete('https://api.public.com/userapigateway/trading/A1/order/X')",
+    ],
+)
+def test_a_raw_http_write_in_a_mock_run_counts_as_a_broker_write(tmp_path: Path, call: str) -> None:
+    res = _run(tmp_path, f"""
+        try:
+            {call}
+        except Exception:
+            pass
+        """)
+    assert not res.passed and res.broker_write_count == 1, res
+

@@ -529,10 +529,11 @@ def test_live_preflight_gives_each_account_its_own_client(
         monkeypatch,
         """
         from public_api_sdk import ApiKeyAuthConfig, PublicApiClient, PublicApiClientConfiguration
-        def make(acct):
-            return PublicApiClient(ApiKeyAuthConfig(api_secret_key="k"),
-                                   config=PublicApiClientConfiguration(default_account_number=acct))
-        margin, ira, margin_again = make("MARGIN-111"), make("IRA-222"), make("MARGIN-111")
+        def make(cfg):
+            return PublicApiClient(ApiKeyAuthConfig(api_secret_key="k"), config=cfg)
+        margin_cfg = PublicApiClientConfiguration(default_account_number="MARGIN-111")
+        ira_cfg = PublicApiClientConfiguration(default_account_number="IRA-222")
+        margin, ira, margin_again = make(margin_cfg), make(ira_cfg), make(margin_cfg)
         assert margin is not margin_again and margin._inner is margin_again._inner
         assert margin._inner is not ira._inner
         assert ira.get_portfolio().account_id == "IRA-222"
@@ -1161,11 +1162,13 @@ def test_mock_gives_each_login_and_account_its_own_client(tmp_path: Path) -> Non
         tmp_path,
         """
         from public_api_sdk import ApiKeyAuthConfig, PublicApiClient, PublicApiClientConfiguration
-        def make(acct):
-            return PublicApiClient(ApiKeyAuthConfig(api_secret_key="k"),
-                                   config=PublicApiClientConfiguration(default_account_number=acct))
-        a, b, a_again = make("A-1"), make("B-2"), make("A-1")
+        def make(cfg):
+            return PublicApiClient(ApiKeyAuthConfig(api_secret_key="k"), config=cfg)
+        a_cfg, b_cfg = (PublicApiClientConfiguration(default_account_number=n) for n in ("A-1", "B-2"))
+        a, b, a_again = make(a_cfg), make(b_cfg), make(a_cfg)
         assert a is not a_again and a._inner is a_again._inner and a._inner is not b._inner
+        # A config object of its own gets a wrapped client of its own.
+        assert make(PublicApiClientConfiguration(default_account_number="A-1"))._inner is not a._inner
         assert (a.account_id, b.account_id) == ("A-1", "B-2")
         a.label = "mine"
         assert not hasattr(b, "label") and not hasattr(a._inner, "label")
