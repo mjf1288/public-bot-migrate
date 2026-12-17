@@ -77,11 +77,12 @@ def test_schwab_negative_price_is_rejected() -> None:
 
 @pytest.mark.parametrize(
     ("asset_type", "expected"),
-    [("EQUITY", AssetKind.EQUITY), ("OPTION", AssetKind.OPTION), (None, AssetKind.OPTION)],
+    [("EQUITY", None), ("OPTION", AssetKind.OPTION), (None, AssetKind.OPTION)],
 )
-def test_schwab_asset_type_wins_over_option_looking_symbol(
-    asset_type: str | None, expected: AssetKind
+def test_schwab_option_looking_symbol_is_an_option_and_equity_asset_type_is_refused(
+    asset_type: str | None, expected: AssetKind | None
 ) -> None:
+    """An equity leg is never sent for an option symbol, and never turned into an option."""
     instrument = {"symbol": "SPY   261217C00720000"}
     if asset_type:
         instrument["assetType"] = asset_type
@@ -91,6 +92,10 @@ def test_schwab_asset_type_wins_over_option_looking_symbol(
         "duration": "DAY",
         "orderLegCollection": [{"instruction": "BUY", "quantity": 1, "instrument": instrument}],
     }
+    if expected is None:
+        with pytest.raises(UnsupportedOrderError, match="assetType EQUITY but its symbol"):
+            parse_schwab_order(spec)
+        return
     assert parse_schwab_order(spec).legs[0].asset is expected
 
 

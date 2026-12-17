@@ -405,14 +405,24 @@ def _parse_leg(leg: Any, index: int) -> LegIntent:
             f"Schwab order leg instrument symbol must be a string, got {symbol!r}."
         )
     raw_symbol = symbol.strip()
-    asset_type = _asset_type(inst.get("assetType"), "assetType")
+    instrument_type = _asset_type(inst.get("assetType"), "assetType")
     leg_type = _asset_type(leg.get("orderLegType"), "orderLegType")
-    if asset_type and leg_type and (asset_type == "OPTION") != (leg_type == "OPTION"):
+    if instrument_type and leg_type and (instrument_type == "OPTION") != (leg_type == "OPTION"):
         raise UnsupportedOrderError(
-            f"Schwab order leg says orderLegType {leg_type} but instrument assetType {asset_type}.",
+            f"Schwab order leg says orderLegType {leg_type} but instrument assetType "
+            f"{instrument_type}.",
             hint="Make orderLegType and the instrument's assetType agree, or leave orderLegType out.",
         )
-    asset_type = asset_type or leg_type
+    asset_type = instrument_type or leg_type
+    # No ticker has the shape of an option symbol, so an equity leg with one is a mistake that
+    # would otherwise go out as an equity order for the option symbol.
+    if asset_type in _EQUITY_ASSET_TYPES and is_option_symbol(raw_symbol):
+        source = "instrument assetType" if instrument_type else "orderLegType"
+        raise UnsupportedOrderError(
+            f"Schwab order leg says {source} {asset_type} but its symbol {raw_symbol!r} is an "
+            "option symbol.",
+            hint="Use assetType OPTION (and orderLegType OPTION, if set) for an option leg.",
+        )
     qty = _decimal(leg.get("quantity"), "quantity")
 
     if asset_type == "OPTION" or (not asset_type and is_option_symbol(raw_symbol)):
@@ -496,8 +506,9 @@ def parse_schwab_order(order_spec: Any) -> OrderIntent:
     childOrderStrategies, specialInstruction, price links, activationPrice, releaseTime,
     taxLotMethod, a non-standard stopType, a routing destination other than AUTO, the AM / PM
     sessions and any unknown session. On a leg: divCapGains, toSymbol, a quantityType other
-    than SHARES, an asset type other than EQUITY, COLLECTIVE_INVESTMENT (ETF) or OPTION, and a
-    positionEffect that contradicts the instruction. A top-level quantity or a
+    than SHARES, an asset type other than EQUITY, COLLECTIVE_INVESTMENT (ETF) or OPTION, an
+    orderLegType that disagrees with assetType, an equity or ETF leg whose symbol is an option
+    symbol, and a positionEffect that contradicts the instruction. A top-level quantity or a
     complexOrderStrategyType that disagrees with the legs is refused too.
     """
     spec = _extract_spec(order_spec)

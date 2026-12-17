@@ -251,7 +251,8 @@ class SchwabCompatClient:
         """Schwab's option chain JSON for up to ``max_expirations`` expirations.
 
         ``from_date`` and ``to_date`` bound the expirations, both days included. Like
-        schwab-py, they take a date, a datetime (only its date counts) or an ISO date string.
+        schwab-py, they take a date or a datetime (only its date counts); the shim also
+        accepts an ISO date string, which schwab-py refuses.
         """
         acct = self._resolve_account_id()
         clean_sym, itype = normalize_underlying(symbol)

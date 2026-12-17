@@ -170,10 +170,47 @@ def test_order_leg_type_must_agree_with_the_instrument(leg_type: str, asset_type
         _refused_everywhere(spec, "orderLegType")
 
 
-def test_order_leg_type_alone_decides_option_or_equity() -> None:
+@pytest.mark.parametrize(
+    ("leg_type", "symbol", "asset"),
+    [("EQUITY", "SPY", AssetKind.EQUITY), ("COLLECTIVE_INVESTMENT", "SPY", AssetKind.EQUITY),
+     ("OPTION", C1, AssetKind.OPTION)],
+)
+def test_order_leg_type_alone_decides_option_or_equity(leg_type: str, symbol: str, asset: AssetKind) -> None:
     spec = _equity(price="1.00")
-    spec["orderLegCollection"] = [_leg("BUY", C1, 1, orderLegType="EQUITY")]
-    assert parse_schwab_order(spec).legs[0].asset is AssetKind.EQUITY
+    instruction = "BUY_TO_OPEN" if asset is AssetKind.OPTION else "BUY"
+    spec["orderLegCollection"] = [_leg(instruction, symbol, 1, orderLegType=leg_type)]
+    assert parse_schwab_order(spec).legs[0].asset is asset
+
+
+@pytest.mark.parametrize(
+    ("asset_type", "leg_type", "symbol", "match"),
+    [
+        (None, "EQUITY", C1, "orderLegType EQUITY"),
+        (None, "COLLECTIVE_INVESTMENT", C1, "orderLegType COLLECTIVE_INVESTMENT"),
+        ("EQUITY", None, C1, "assetType EQUITY"),
+        ("EQUITY", "EQUITY", C1, "assetType EQUITY"),
+        ("COLLECTIVE_INVESTMENT", None, C1, "assetType COLLECTIVE_INVESTMENT"),
+        ("EQUITY", None, "SPY270115C00715000", "assetType EQUITY"),  # Public's compact OSI
+        ("EQUITY", None, "SPY_011527C715", "assetType EQUITY"),  # legacy tda-api symbol
+    ],
+)
+def test_equity_leg_with_an_option_symbol_is_refused(
+    asset_type: str | None, leg_type: str | None, symbol: str, match: str
+) -> None:
+    extra = {"orderLegType": leg_type} if leg_type else {}
+    for instruction in ("BUY", "BUY_TO_OPEN"):
+        spec = _equity(price="1.00")
+        spec["orderLegCollection"] = [_leg(instruction, symbol, 1, asset_type, **extra)]
+        with pytest.raises(UnsupportedOrderError, match=f"{match} but its symbol") as caught:
+            parse_schwab_order(spec)
+        assert "assetType OPTION" in (caught.value.hint or "")
+        _refused_everywhere(spec, "is an option symbol")
+
+
+def test_option_symbol_with_no_type_is_still_an_option() -> None:
+    spec = _equity(price="1.00")
+    spec["orderLegCollection"] = [_leg("BUY_TO_OPEN", C1, 1)]
+    assert parse_schwab_order(spec).legs[0].asset is AssetKind.OPTION
 
 
 @pytest.mark.parametrize(
