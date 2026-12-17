@@ -2,6 +2,7 @@
 
 import datetime as dt
 import os
+from zoneinfo import ZoneInfo
 
 from schwab.orders.common import (
     ComplexOrderStrategyType,
@@ -24,7 +25,7 @@ def main() -> None:
         token_path=os.environ.get("SCHWAB_TOKEN_PATH", "/tmp/token.json"),
     )
     acct_hash = client.get_account_numbers().json()[0]["hashValue"]
-    today = dt.date(2026, 12, 17)
+    today = dt.datetime.now(ZoneInfo("America/New_York")).date()
 
     chain = client.get_option_chain(
         "SPY",
