@@ -101,6 +101,7 @@ def log(line):
 
 class Transport:
     base_url = "https://fake"
+    timeout = 30
     session = None
 
     def post(self, endpoint, **kwargs):
@@ -126,6 +127,14 @@ class FakeBroker:
         self.strategy_preflight = StrategyPreflight(self.perform_multi_leg_preflight_calculation)
         key = getattr(auth_config, "api_secret_key", None)
         log(f"BUILD key={key} account={getattr(config, 'default_account_number', None)}")
+
+    @property
+    def api_endpoint(self):
+        return self.api_client.base_url
+
+    @api_endpoint.setter
+    def api_endpoint(self, value):
+        self.api_client.base_url = value.rstrip("/")
 
     def get_portfolio(self, account_id=None):
         return SimpleNamespace(account_id=account_id or self.config.default_account_number)
@@ -278,6 +287,40 @@ def test_live_preflight_subclass_that_sets_config_first_uses_its_own_login(
     assert broker_log == ["BUILD key=key-sub account=IRA-777"]
 
 
+SUBCLASSES_OF_ONE_LOGIN = """
+from public_api_sdk import ApiKeyAuthConfig, PublicApiClient, PublicApiClientConfiguration as C
+
+
+class IRA(PublicApiClient):
+    def __init__(self):
+        super().__init__(ApiKeyAuthConfig(api_secret_key="k"))
+        self.config = C(default_account_number="IRA-1")
+
+
+class Margin(PublicApiClient):
+    def __init__(self):
+        super().__init__(ApiKeyAuthConfig(api_secret_key="k"))
+        self.config = C(default_account_number="MARGIN-2")
+
+
+ira, margin = IRA(), Margin()
+reads = (ira.get_portfolio().account_id, margin.get_portfolio().account_id)
+assert reads == ("IRA-1", "MARGIN-2"), reads
+"""
+
+
+@pytest.mark.parametrize("live", [False, True], ids=["mock", "live-preflight"])
+def test_each_subclass_instance_wraps_a_client_of_its_own(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, live: bool
+) -> None:
+    if live:
+        res, broker_log = _live(tmp_path, monkeypatch, SUBCLASSES_OF_ONE_LOGIN)
+        assert broker_log == ["BUILD key=k account=None"] * 2
+    else:
+        res = _run(tmp_path, SUBCLASSES_OF_ONE_LOGIN)
+    assert res.passed, res.error
+
+
 # --- verify-clients-http-4: assignments the mock reads reach it ---
 
 
@@ -306,6 +349,7 @@ def test_assignments_the_wrapped_mock_reads_reach_it(tmp_path: Path) -> None:
         assert listed[0] == "2027-03-01", listed[0]
         assert mock._inner.today == dt.date(2027, 3, 1)
         assert [a.account_id for a in mock.get_accounts().accounts] == ["ACC-2"]
+        assert mock.get_portfolio().account_id == "ACC-2"  # the default account follows
         """,
     )
     assert res.passed, res.error
@@ -342,6 +386,90 @@ def test_each_client_call_is_its_own_object_sharing_only_the_broker(tmp_path: Pa
     )
     assert res.passed, res.error
     assert (res.preflight_count, res.simulated_order_count) == (6, 6)
+
+
+SETTINGS_STAY_PER_CLIENT = """
+from public_api_sdk import ApiKeyAuthConfig, PublicApiClient, PublicApiClientConfiguration as C
+
+
+def login():
+    return ApiKeyAuthConfig(api_secret_key="k")
+
+
+ira, margin = PublicApiClient(login()), PublicApiClient(login())
+ira.config = C(default_account_number="IRA-1")
+margin.config = C(default_account_number="MARGIN-2")
+reads = (ira.get_portfolio().account_id, margin.get_portfolio().account_id)
+assert reads == ("IRA-1", "MARGIN-2"), reads
+
+
+def client_a():
+    return PublicApiClient(login(), config=C(default_account_number="A"))
+
+
+first, second = client_a(), client_a()
+endpoint = second.api_endpoint
+first.config = C(default_account_number="B")
+assert second.get_portfolio().account_id == "A"
+assert client_a().config.default_account_number == "A"  # built later with A
+first.api_endpoint = "https://gateway.example.test"
+first.api_client.timeout = 5
+assert first.api_endpoint == first.api_client.base_url == "https://gateway.example.test"
+assert (second.api_endpoint, second.api_client.timeout) == (endpoint, 30)
+assert (client_a().api_endpoint, client_a().api_client.timeout) == (endpoint, 30)
+second.api_client.timeout = 7  # changed on the raw client of a client sharing its wrapped one
+assert (client_a().api_client.timeout, first.api_client.timeout) == (30, 5)
+assert second.api_client.timeout == 7 and second.get_portfolio().account_id == "A"
+"""
+
+
+@pytest.mark.parametrize("live", [False, True], ids=["mock", "live-preflight"])
+def test_a_setting_changed_on_one_client_stays_on_that_client(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, live: bool
+) -> None:
+    if live:
+        res, _ = _live(tmp_path, monkeypatch, SETTINGS_STAY_PER_CLIENT)
+    else:
+        res = _run(tmp_path, SETTINGS_STAY_PER_CLIENT)
+    assert res.passed, res.error
+
+
+def test_clients_of_one_account_see_each_others_dry_run_orders(tmp_path: Path) -> None:
+    res = _run(
+        tmp_path,
+        """
+        from public_api_sdk import ApiKeyAuthConfig, PublicApiClient, PublicApiClientConfiguration as C
+        from public_api_sdk.exceptions import NotFoundError
+        from public_bot_migrate import ExecutionGuard, GuardConfig
+
+
+        def guard(account=None, later=None):
+            client = PublicApiClient(ApiKeyAuthConfig(api_secret_key="k"),
+                                     config=C(default_account_number=account))
+            if later:
+                client.config = C(default_account_number=later)
+            return ExecutionGuard(client, GuardConfig(max_orders_per_minute=1))
+
+
+        trader, monitor = guard("A-1"), guard("A-1")
+        order, preflight = spread()
+        trader.submit_native_order(order, preflight)
+        for reader in (monitor, guard(later="A-1")):  # as at Public: the account's orders
+            status = reader.get_order(order.order_id).status
+            assert getattr(status, "value", status) == "NEW", status
+        for other in (guard("B-2"), guard(later="B-2")):  # another account: not there
+            try:
+                other.get_order(order.order_id)
+            except NotFoundError:
+                pass
+            else:
+                raise AssertionError("another account's client saw the order")
+        monitor.submit_native_order(*spread())  # each client keeps its own rate limit
+        """,
+        spread=True,
+    )
+    assert res.passed, res.error
+    assert res.simulated_order_count == 2
 
 
 # --- verify-clients-http-6: no client cache keyed on a dead object's id() ---
@@ -415,9 +543,13 @@ def test_mock_raw_http_client_keeps_settings_and_refuses_only_requests(tmp_path:
         from public_api_sdk import ApiKeyAuthConfig, PublicApiClient
 
         c = PublicApiClient(ApiKeyAuthConfig(api_secret_key="k"))
-        c.api_client.timeout = 10
+        # What the SDK's ApiClient always has reads as there (no request is made).
+        assert (c.api_client.base_url, c.api_client.timeout) == ("https://api.public.com", 30)
+        c.api_client.timeout = max(c.api_client.timeout, 60)
+        c.api_endpoint = "https://gateway.example.test/"
+        assert c.api_client.base_url == "https://gateway.example.test"  # as in the SDK
         c.api_client.session.headers["X-Bot"] = "mine"
-        assert c.api_client.timeout == 10 and c.api_client.session.headers["X-Bot"] == "mine"
+        assert c.api_client.timeout == 60 and c.api_client.session.headers["X-Bot"] == "mine"
         for request in (lambda: c.api_client.session.request("GET", "https://api.public.com/x"),
                         lambda: c.api_client.session.get("https://api.public.com/x"),
                         lambda: c.api_client.get("/userapigateway/trading/account")):
@@ -581,9 +713,16 @@ def test_mock_resolves_the_account_like_the_sdk() -> None:
     assert mock.get_portfolio(account_id="A-1").account_id == "A-1"
     mock.config = PublicApiClientConfiguration(default_account_number="IRA-9")
     assert mock.get_portfolio().account_id == "IRA-9"
-    # Built directly without a config, the mock keeps its documented default account.
+    # Built directly without a config, the mock keeps its documented default account, and
+    # its own config follows later assignments to account_id.
     assert MockPublicSdkClient().get_portfolio().account_id == "ACC123456"
     assert MockPublicSdkClient(account_id="ACC-7").get_portfolio().account_id == "ACC-7"
+    own = MockPublicSdkClient()
+    own.account_id = "MY-ACCT"
+    assert own.get_portfolio().account_id == own.config.default_account_number == "MY-ACCT"
+    given = MockPublicSdkClient(config=PublicApiClientConfiguration(default_account_number="CFG-1"))
+    given.account_id = "OTHER"  # a config the caller passed stays as given
+    assert given.get_portfolio().account_id == given.config.default_account_number == "CFG-1"
 
 
 def test_mock_parameters_match_the_sdk() -> None:

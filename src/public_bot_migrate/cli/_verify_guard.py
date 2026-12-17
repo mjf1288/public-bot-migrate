@@ -25,11 +25,14 @@ guarded process is appended to a shared events file, which the parent reads to d
 verdict. What gets patched:
 
 * ``PublicApiClient`` becomes a stand-in class. Each call builds a new :class:`_GuardedSdk`
-  proxy that blocks and records every write and counts preflights; ``isinstance`` and
-  subclassing work. The proxies of one login, account and base URL share the client they
-  wrap (the broker state): in mock mode an offline ``MockPublicSdkClient`` that gets the
-  bot's own configuration and never sees the user's key, in live-preflight mode a real
-  client.
+  proxy that blocks and records every write; ``isinstance`` and subclassing work. In mock
+  mode the proxy wraps an offline ``MockPublicSdkClient`` that gets the bot's own
+  configuration and never sees the user's key, and counts preflights; in live-preflight
+  mode it wraps a real client, whose guarded HTTP transport counts the preflights it
+  sends. The proxies of one login, account and base URL share the client they wrap until
+  one of them changes a setting of its own (its config, say), and share the dry-run order
+  book, which stands in for the orders Public holds. Each instance of a subclass wraps a
+  client of its own.
 * Below the client, the SDK's ``ApiClient``, ``requests``, ``urllib3``, ``http.client``
   (``urllib``) and ``httpx`` refuse writes to Public (in mock mode, any request to Public),
   so a client rebuilt by ``importlib.reload`` or reached through ``proxy._inner`` cannot
@@ -201,6 +204,7 @@ class _State:
     proxies: list[Any] = field(default_factory=list)
     mocks: list[Any] = field(default_factory=list)
     clients: dict[Any, tuple[Any, Any]] = field(default_factory=dict)  # (auth, wrapped client)
+    books: dict[Any, tuple[Any, Any]] = field(default_factory=dict)  # (auth, dry-run order book)
     wrapped: dict[int, Any] = field(default_factory=dict)
     real_client_cls: Any = None
 
@@ -241,8 +245,8 @@ _REAL_INSTANCE_ATTRS = frozenset(
 
 
 class _ProxyState:
-    __slots__ = ("inner", "built", "factory", "init_ran", "pending", "preflight_calls",
-                 "write_attempts", "transport")
+    __slots__ = ("inner", "built", "factory", "init_ran", "pending", "detach", "auth",
+                 "preflight_calls", "write_attempts", "transport")
 
     def __init__(self, inner: Any, factory: Any) -> None:
         self.inner = inner
@@ -250,6 +254,10 @@ class _ProxyState:
         self.factory = factory
         self.init_ran = False  # a subclass's super().__init__(...) has run
         self.pending: dict[str, Any] = {}  # assigned before super().__init__(...)
+        # While the wrapped client is shared with other clients: builds this client's own
+        # from its own arguments (see _own_inner). None once the wrapped client is its own.
+        self.detach: Any = None
+        self.auth: Any = None  # the login the client was built with, if known
         self.preflight_calls: list[str] = []
         self.write_attempts: list[str] = []
         self.transport: Any = None
@@ -266,6 +274,24 @@ def _inner_of(proxy: Any) -> Any:
         st.built = True
         st.inner = st.factory()
     return st.inner
+
+
+def _own_inner(proxy: Any) -> Any:
+    """The proxy's wrapped client, made the proxy's own first if it is shared.
+
+    Clients of one login, account and base URL share a wrapped client until one of them
+    changes a setting of its own (config, api_endpoint, an attribute of its HTTP client).
+    That client then gets a wrapped client built from its own arguments, and the change is
+    made there, so the other clients keep their settings, as separate clients do in
+    production. The proxy's guarded HTTP client then stands for the new client's, and keeps
+    what a mock run stored on it."""
+    st = _pstate(proxy)
+    if st.detach is not None:
+        detach, st.detach = st.detach, None
+        st.inner, st.built = detach(), True
+        if st.transport is not None:
+            object.__setattr__(st.transport, "_t_inner", getattr(st.inner, "api_client", None))
+    return _inner_of(proxy)
 
 
 def _pre_init(st: _ProxyState) -> bool:
@@ -333,7 +359,8 @@ def _mock_missing(what: str) -> VerifyMockMissing:
 
 
 class _GuardedSdk:
-    """Proxy around a Public SDK client: counts preflights, blocks and records writes."""
+    """Proxy around a Public SDK client: blocks and records writes, and counts preflights
+    (those of a real client are counted by its guarded HTTP transport instead)."""
 
     def __init__(self, inner: Any = None, *, factory: Any = None) -> None:
         object.__setattr__(self, _STATE_ATTR, _ProxyState(inner, factory))
@@ -344,10 +371,18 @@ class _GuardedSdk:
         return _inner_of(self)
 
     def __getattr__(self, name: str) -> Any:
-        if name.startswith("__") or name == _STATE_ATTR or name.startswith("_public_bot_migrate_"):
-            # Not ours: dunders, and the kit's own bookkeeping, which lives on this object
-            # like on a real client (reading it never builds the wrapped client).
+        if name.startswith("__") or name == _STATE_ATTR:
             raise AttributeError(name)
+        if name.startswith("_public_bot_migrate_"):
+            # The kit's own bookkeeping lives on this object, like on a real client (reading
+            # it never builds the wrapped client), except what the stand-in shares between
+            # clients (the dry-run order book: see install).
+            shared_state = getattr(type(self), "_pbm_shared_state", None)
+            value = shared_state(self, name) if shared_state is not None else None
+            if value is None:
+                raise AttributeError(name)
+            object.__setattr__(self, name, value)
+            return value
         st = _pstate(self)
         if _pre_init(st):
             # In a subclass's __init__ before super().__init__(...), like on the real class,
@@ -363,7 +398,7 @@ class _GuardedSdk:
             if _pre_init(st):
                 st.pending[name] = value  # readable now; see the guarded __init__
                 return
-            inner = _inner_of(self)
+            inner = _own_inner(self)  # this client's setting, not its siblings'
             setattr(inner, name, value)
             if name == "api_client":
                 st.transport = None
@@ -429,23 +464,35 @@ def _offline_session() -> Any:
     return OfflineSession()
 
 
+_SDK_TIMEOUT = 30  # seconds: the default timeout of the SDK's ApiClient
+
+
 class _GuardedTransport:
     """The SDK's raw HTTP client as a script sees it through verify: reads and preflights only.
 
-    In a mock run there is no HTTP client behind it: attributes the script assigns (a
-    timeout, say) are kept here and read back, ``session`` is a session whose headers can
-    be edited, and only an actual request fails, with VerifyMockMissing."""
+    In a mock run there is no HTTP client behind it. ``timeout`` starts at the SDK's
+    default, ``base_url`` reads as the client's api_endpoint (as in the SDK) until the
+    script assigns one, attributes the script assigns are kept here and read back,
+    ``session`` is a session whose headers can be edited, and only an actual request fails,
+    with VerifyMockMissing."""
 
     def __init__(self, inner: Any, owner: Any) -> None:
         object.__setattr__(self, "_t_inner", inner)
         object.__setattr__(self, "_t_owner", owner)
-        object.__setattr__(self, "_t_local", {})
+        object.__setattr__(self, "_t_local", {"timeout": _SDK_TIMEOUT})  # mock runs only
 
     def _real(self, name: str) -> Any:
         inner = object.__getattribute__(self, "_t_inner")
         if inner is None:
             raise _mock_missing(f"api_client.{name}")
         return inner
+
+    def _own_real(self, name: str) -> Any:
+        """The HTTP client behind this transport, after making the owner's wrapped client its
+        own (see _own_inner, which points this transport at the new client's), so that a
+        setting changed here stays on the owner's client."""
+        _own_inner(object.__getattribute__(self, "_t_owner"))
+        return self._real(name)
 
     def get(self, endpoint: str, *args: Any, **kwargs: Any) -> Any:
         return self._real("get").get(endpoint, *args, **kwargs)
@@ -478,13 +525,18 @@ class _GuardedTransport:
                 local[name] = _offline_session()
             if name in local:
                 return local[name]
+            if name == "base_url":  # the SDK's api_endpoint is its HTTP client's base_url
+                owner = object.__getattribute__(self, "_t_owner")
+                endpoint = getattr(_inner_of(owner), "api_endpoint", None)
+                if isinstance(endpoint, str):
+                    return endpoint
         return getattr(self._real(name), name)  # its session and the layers below are guarded
 
     def __setattr__(self, name: str, value: Any) -> None:
         if object.__getattribute__(self, "_t_inner") is None:  # a mock run: kept here
             object.__getattribute__(self, "_t_local")[name] = value
             return
-        inner = self._real(name)
+        inner = self._own_real(name)
         setattr(inner, name, value)
         if name == "session":
             _guard_session(inner, value)
@@ -499,7 +551,7 @@ def _forwarding_property(name: str) -> property:
     def fset(self: Any, value: Any) -> None:
         if _pre_init(_pstate(self)):
             raise _not_yet(self, name)
-        setattr(_inner_of(self), name, value)
+        setattr(_own_inner(self), name, value)  # this client's setting, not its siblings'
 
     return property(fget, fset)
 
@@ -513,20 +565,24 @@ def _forwarder(name: str) -> Any:
 
 
 def _guarded_class(real_cls: type, *, shared: Any, inner_for_subclass: Any,
-                   forwarded: frozenset[str], set_by_init: frozenset[str]) -> type:
+                   forwarded: frozenset[str], set_by_init: frozenset[str],
+                   on_init: Any = None, shared_state: Any = None) -> type:
     """A stand-in for ``real_cls`` whose instances are guarded proxies.
 
     Calling it directly returns ``shared(*args, **kwargs)`` (a new proxy). A subclass the
-    script defines (``class BotClient(PublicApiClient)``) gets its own proxy; the wrapped
-    client is built from the arguments its ``super().__init__(...)`` passes. Before that
-    call the proxy behaves like the real class before its ``__init__``: names in
-    ``forwarded`` the subclass assigns can be read back, other instance attributes do not
-    exist yet, and nothing is built. ``super().__init__`` then replaces those in
+    script defines (``class BotClient(PublicApiClient)``) gets its own proxy, and its own
+    wrapped client, built by ``inner_for_subclass`` from the arguments its
+    ``super().__init__(...)`` passes (``on_init(proxy, *args, **kwargs)`` then runs, if
+    given). Before that call the proxy behaves like the real class before its ``__init__``:
+    names in ``forwarded`` the subclass assigns can be read back, other instance attributes
+    do not exist yet, and nothing is built. ``super().__init__`` then replaces those in
     ``set_by_init``, as the real ``__init__`` does, and the rest go to the wrapped client. A
     subclass that never calls it gets a client built without arguments on first use. Its own
     methods and attributes, ``super()`` calls and ``isinstance`` work, and every write still
     goes through the proxy. ``forwarded`` are the names an assignment sends to the wrapped
-    client.
+    client. ``shared_state(proxy, name)``, if given, returns the value of a
+    ``_public_bot_migrate_*`` bookkeeping attribute that the proxy shares with other
+    clients, or None for one of its own.
     """
     ns: dict[str, Any] = {
         "__module__": real_cls.__module__,
@@ -534,6 +590,7 @@ def _guarded_class(real_cls: type, *, shared: Any, inner_for_subclass: Any,
         "__doc__": f"{real_cls.__name__} under public-bot-migrate verify (writes are blocked).",
         "_pbm_real_cls": real_cls,
         "_pbm_forwarded": forwarded,
+        "_pbm_shared_state": staticmethod(shared_state) if shared_state is not None else None,
     }
     for name in dir(real_cls):
         if name.startswith("_") or name == "api_client":
@@ -572,6 +629,8 @@ def _guarded_class(real_cls: type, *, shared: Any, inner_for_subclass: Any,
         for name, value in pending.items():
             if name not in set_by_init:
                 _GuardedSdk.__setattr__(self, name, value)
+        if on_init is not None:
+            on_init(self, *args, **kwargs)
 
     ns["__new__"] = __new__
     ns["__init__"] = __init__
@@ -579,9 +638,13 @@ def _guarded_class(real_cls: type, *, shared: Any, inner_for_subclass: Any,
     return guarded
 
 
-def _new_proxy(cls: type, inner: Any) -> Any:
+def _new_proxy(cls: type, inner: Any, *, detach: Any = None, auth: Any = None) -> Any:
+    """A new proxy around ``inner``. ``detach`` builds the proxy's own wrapped client when
+    ``inner`` is shared with other clients (see _own_inner)."""
     obj: Any = object.__new__(cls)
     _GuardedSdk.__init__(obj, inner)
+    st = _pstate(obj)
+    st.detach, st.auth = detach, auth
     if _state is not None:
         _state.proxies.append(obj)
     return obj
@@ -1349,36 +1412,67 @@ def install(config: Mapping[str, Any]) -> _State:
     def inner_for(*args: Any, **kwargs: Any) -> Any:
         return new_mock(*args, **kwargs) if mode == "mock" else real_inner(*args, **kwargs)
 
-    def identity(*args: Any, **kwargs: Any) -> tuple[Any, ...]:
-        auth = kwargs.get("auth_config", args[0] if args else None)
-        cfg = config_of(*args, **kwargs)
+    def auth_of(*args: Any, **kwargs: Any) -> Any:
+        return kwargs.get("auth_config", args[0] if args else None)
+
+    def identity(auth: Any, cfg: Any) -> tuple[Any, ...]:
+        """A login, default account and base URL. A login without an API key (OAuth, say) is
+        told apart by its auth object: every cache keyed on it keeps that object alive, so
+        its id() is never reused by another login."""
         key = getattr(auth, "api_secret_key", None)
-        login = ("key", key) if key else ("auth", id(auth))  # see shared_inner
+        login = ("key", key) if key else ("auth", id(auth))
         return (login, getattr(cfg, "default_account_number", None), getattr(cfg, "base_url", None))
 
     def shared_inner(*args: Any, **kwargs: Any) -> Any:
-        """The wrapped client (the broker state) for a login, account and base URL, built once.
-
-        A login without an API key (OAuth, say) is told apart by its auth object, which the
-        cache entry keeps alive so that its id() is never reused by another login."""
-        key = identity(*args, **kwargs)
+        """The wrapped client that the clients of a login, account and base URL share until
+        one of them changes a setting of its own (see _own_inner), built once."""
+        auth = auth_of(*args, **kwargs)
+        key = identity(auth, config_of(*args, **kwargs))
         entry = state.clients.get(key)
         if entry is None:
-            auth = kwargs.get("auth_config", args[0] if args else None)
             entry = state.clients[key] = (auth, inner_for(*args, **kwargs))
         return entry[1]
 
+    def shared_state(proxy: Any, name: str) -> Any:
+        """The dry-run order book of the proxy's login, default account and base URL (taken
+        from its config when a guard first asks for it), or None for other bookkeeping.
+
+        Every order is dry-run under verify, so this book stands in for the orders Public
+        holds, which every client of the account sees: an order placed through one client
+        can be read, replaced or cancelled through another. Everything else (the rate limit,
+        say) stays per client object."""
+        st = _pstate(proxy)
+        if name != engine_mod._BOOK_ATTR or st.auth is None or _pre_init(st):
+            return None
+        key = identity(st.auth, getattr(_inner_of(proxy), "config", None))
+        entry = state.books.get(key)
+        if entry is None:
+            entry = state.books[key] = (st.auth, {})
+        return entry[1]
+
     def new_client(*args: Any, **kwargs: Any) -> Any:
-        """Each PublicApiClient(...) call is its own client object, as in production: guard
-        bookkeeping and the bot's attributes are per object; only the broker state is shared."""
-        return _new_proxy(public_client_cls, shared_inner(*args, **kwargs))
+        """Each PublicApiClient(...) call is its own client object, as in production: its
+        settings, guard bookkeeping and the bot's attributes are its own. Clients of one
+        login, account and base URL share the wrapped client until one changes a setting
+        (see _own_inner), and the dry-run order book (see shared_state)."""
+        return _new_proxy(
+            public_client_cls,
+            shared_inner(*args, **kwargs),
+            detach=lambda: inner_for(*args, **kwargs),
+            auth=auth_of(*args, **kwargs),
+        )
+
+    def subclass_built(proxy: Any, *args: Any, **kwargs: Any) -> None:
+        _pstate(proxy).auth = auth_of(*args, **kwargs)
 
     public_client_cls = _guarded_class(
         real_client_cls,
         shared=new_client,
-        inner_for_subclass=shared_inner,
+        inner_for_subclass=inner_for,
         forwarded=_REAL_INSTANCE_ATTRS,
         set_by_init=_REAL_INSTANCE_ATTRS,
+        on_init=subclass_built,
+        shared_state=shared_state,
     )
 
     def own_mock(*args: Any, **kwargs: Any) -> Any:

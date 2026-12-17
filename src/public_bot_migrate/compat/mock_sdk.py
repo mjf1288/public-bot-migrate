@@ -112,11 +112,12 @@ class MockPublicSdkClient:
 
     Accounts are resolved like PublicApiClient: the ``account_id`` argument, else
     ``config.default_account_number``, else ``ValueError("No account ID provided")``.
-    Built without ``config``, the mock's config uses ``account_id`` (default "ACC123456")
-    as its default account; built with a ``config``, that config is used as given, so a
-    config without a default account makes every account-scoped call without
-    ``account_id`` raise, as the SDK does. ``account_id`` is also the one account that
-    ``get_accounts`` lists. Assigning a new ``config`` later changes the default account.
+    Built without ``config``, the mock makes a config of its own whose default account is
+    ``account_id`` (default "ACC123456") and follows later assignments to ``account_id``.
+    Built with a ``config``, that config is used as given, so a config without a default
+    account makes every account-scoped call without ``account_id`` raise, as the SDK does.
+    ``account_id`` is also the one account that ``get_accounts`` lists. Assigning a new
+    ``config`` later changes the default account.
 
     ``today`` defaults to the current date in New York. Option expirations are listed
     relative to it: today itself on any day of the week (so a 0DTE bot can be checked on
@@ -131,18 +132,28 @@ class MockPublicSdkClient:
     cancelled_order_ids: list[str] = field(default_factory=list)
     replace_requests: list[Any] = field(default_factory=list)
     _orders_by_id: dict[str, Any] = field(default_factory=dict)
-    # Like PublicApiClient.config. Without one, default_account_number is the mock's
-    # account_id.
+    # Like PublicApiClient.config. Without one, the mock makes its own, whose
+    # default_account_number follows the mock's account_id (see __setattr__).
     config: Any = field(default=None, repr=False, compare=False)
     _api_endpoint: str = field(default=PROD_BASE_URL, repr=False)
 
     def __post_init__(self) -> None:
         if self.config is None:
-            self.config = PublicApiClientConfiguration(
+            own = PublicApiClientConfiguration(
                 default_account_number=self.account_id, base_url=self._api_endpoint
             )
+            self._own_config = self.config = own
         elif isinstance(getattr(self.config, "base_url", None), str):
             self._api_endpoint = self.config.base_url.rstrip("/")
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        super().__setattr__(name, value)
+        if name != "account_id":
+            return
+        own = getattr(self, "_own_config", None)
+        if own is not None and self.config is own:
+            # The mock's own config (it was built without one): its default account follows.
+            own.default_account_number = value
 
     def _account(self, account_id: str | None) -> str:
         """The account a call is for, resolved like PublicApiClient's __get_account_id."""
