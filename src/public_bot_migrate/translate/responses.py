@@ -6,8 +6,9 @@ import datetime as dt
 from decimal import Decimal
 from typing import Any
 
+from public_bot_migrate.exceptions import MigrationError
 from public_bot_migrate.translate.status import public_status_to_schwab
-from public_bot_migrate.translate.symbols import parse_option_symbol
+from public_bot_migrate.translate.symbols import parse_option_symbol, to_schwab_option_symbol
 
 
 def _f(value: Decimal | float | int | str | None, default: float = 0.0) -> float:
@@ -253,57 +254,163 @@ def _contracts_by_strike(
     return by_strike
 
 
+# Orders read back from Public report REGULAR / REST_OF_DAY / TWENTY_FOUR_HOURS
+# (OrderMarketSession); dry-run views carry the request's CORE / EXTENDED / TWENTY_FOUR_HOURS.
+# TWENTY_FOUR_HOURS has no Schwab equivalent: it reads back as session "TWENTY_FOUR_HOURS",
+# which is not a Schwab value. parse_schwab_order maps it back, so a read-back 24-hour order is
+# re-placed as a 24-hour order rather than as a regular-hours one. UNKNOWN reads back with no
+# session.
+_SCHWAB_SESSIONS = {
+    "CORE": "NORMAL",
+    "REGULAR": "NORMAL",
+    "EXTENDED": "SEAMLESS",
+    "REST_OF_DAY": "SEAMLESS",
+    "TWENTY_FOUR_HOURS": "TWENTY_FOUR_HOURS",
+}
+
+
+def _schwab_symbol(symbol: Any, is_option: bool) -> str:
+    """Option symbols in Schwab's padded OSI, as the bot placed them (SPX reads back as SPXW)."""
+    text = str(symbol or "")
+    if not is_option or not text:
+        return text
+    try:
+        return to_schwab_option_symbol(text)
+    except MigrationError:
+        return text
+
+
+def _enum_str(value: Any) -> str:
+    return str(getattr(value, "value", value) or "").upper()
+
+
+def _schwab_instruction(side: Any, open_close: Any, *, is_option: bool) -> str:
+    """Map Public side + open/close to Schwab's instruction vocabulary."""
+    s = _enum_str(side)
+    oc = _enum_str(open_close)
+    if is_option:
+        return f"{s}_TO_{oc}" if oc else s
+    if s == "SELL" and oc == "OPEN":
+        return "SELL_SHORT"
+    if s == "BUY" and oc == "CLOSE":
+        return "BUY_TO_COVER"
+    return s
+
+
 def order_to_schwab_order(order: Any) -> dict[str, Any]:
-    """Convert a Public Order model into Schwab's `get_order` JSON dict."""
+    """Convert a Public Order model into Schwab's `get_order` JSON dict.
+
+    Multi-leg orders come back the way Schwab reports them: a positive price with
+    orderType NET_CREDIT or NET_DEBIT (Public signs credits negative), and each leg's
+    quantity in contracts or shares rather than as a ratio.
+
+    Like Schwab's, the result carries orderStrategyType ("SINGLE"), complexOrderStrategyType
+    ("NONE" for one leg; "CUSTOM" for several, as Public does not report a strategy) and each
+    leg's orderLegType, which schwab.contrib.orders.construct_repeat_order needs.
+
+    The result never carries a term parse_schwab_order refuses (childOrderStrategies,
+    specialInstruction, price links, activationPrice, a non-standard stopType, an AM or PM
+    session, an unknown key), so a bot can read an order back and replace it. A Public 24-hour
+    equity order reads back with session "TWENTY_FOUR_HOURS", which is not a Schwab session
+    value: parse_schwab_order accepts it, but schwab-py's Session enum (and so
+    construct_repeat_order) does not.
+    """
     inst = getattr(order, "instrument", None)
     legs_in = getattr(order, "legs", None) or []
     schwab_legs: list[dict[str, Any]] = []
+    order_qty = _f(getattr(order, "quantity", 0))
+    raw_limit = getattr(order, "limit_price", None)
+    order_type = _enum_str(getattr(order, "type", "LIMIT")) or "LIMIT"
+    price = _f(raw_limit)
 
     if legs_in:
         for leg in legs_in:
             leg_inst = getattr(leg, "instrument", None)
-            sym = getattr(leg_inst, "symbol", "")
-            ltype = str(getattr(leg_inst, "type", "OPTION")).upper()
-            side = str(getattr(leg, "side", "")).upper()
-            oc = str(getattr(leg, "open_close_indicator", "") or "").upper()
-            instr = f"{side}_TO_{oc}" if oc else side
+            ltype = _enum_str(getattr(leg_inst, "type", "OPTION"))
+            is_option = "OPTION" in ltype
+            ratio = _f(getattr(leg, "ratio_quantity", 1), 1.0) or 1.0
             schwab_legs.append(
                 {
-                    "instruction": instr,
-                    "quantity": _f(getattr(leg, "ratio_quantity", 1), 1.0),
+                    "instruction": _schwab_instruction(
+                        getattr(leg, "side", ""),
+                        getattr(leg, "open_close_indicator", None),
+                        is_option=is_option,
+                    ),
+                    "quantity": ratio * order_qty,
+                    "orderLegType": "OPTION" if is_option else "EQUITY",
                     "instrument": {
-                        "assetType": "OPTION" if "OPTION" in ltype else "EQUITY",
-                        "symbol": sym,
+                        "assetType": "OPTION" if is_option else "EQUITY",
+                        "symbol": _schwab_symbol(getattr(leg_inst, "symbol", ""), is_option),
                     },
                 }
             )
+        if raw_limit is not None and order_type == "LIMIT":
+            if price < 0:
+                order_type, price = "NET_CREDIT", abs(price)
+            elif price > 0:
+                order_type = "NET_DEBIT"
     else:
-        sym = getattr(inst, "symbol", "")
-        itype = str(getattr(inst, "type", "EQUITY")).upper()
-        side = str(getattr(order, "side", "")).upper()
-        oc = str(getattr(order, "open_close_indicator", "") or "").upper()
-        instr = f"{side}_TO_{oc}" if oc else side
+        itype = _enum_str(getattr(inst, "type", "EQUITY"))
+        is_option = "OPTION" in itype
         schwab_legs.append(
             {
-                "instruction": instr,
-                "quantity": _f(getattr(order, "quantity", 0)),
+                "instruction": _schwab_instruction(
+                    getattr(order, "side", ""),
+                    getattr(order, "open_close_indicator", None),
+                    is_option=is_option,
+                ),
+                "quantity": order_qty,
+                "orderLegType": "OPTION" if is_option else "EQUITY",
                 "instrument": {
-                    "assetType": "OPTION" if "OPTION" in itype else "EQUITY",
-                    "symbol": sym,
+                    "assetType": "OPTION" if is_option else "EQUITY",
+                    "symbol": _schwab_symbol(getattr(inst, "symbol", ""), is_option),
                 },
             }
         )
 
-    return {
+    filled = _f(getattr(order, "filled_quantity", 0))
+    out: dict[str, Any] = {
         "orderId": getattr(order, "order_id", ""),
         "status": public_status_to_schwab(getattr(order, "status", "UNKNOWN")),
-        "orderType": str(getattr(order, "type", "LIMIT")),
-        "quantity": _f(getattr(order, "quantity", 0)),
-        "filledQuantity": _f(getattr(order, "filled_quantity", 0)),
-        "price": _f(getattr(order, "limit_price", None)),
+        "orderStrategyType": "SINGLE",
+        # Public does not report a strategy, so a multi-leg order reads back as CUSTOM.
+        "complexOrderStrategyType": "CUSTOM" if len(legs_in) > 1 else "NONE",
+        "orderType": order_type,
+        "quantity": order_qty,
+        "filledQuantity": filled,
+        "remainingQuantity": max(order_qty - filled, 0.0),
+        "price": price,
         "averagePrice": _f(getattr(order, "average_price", None)),
         "orderLegCollection": schwab_legs,
     }
+
+    created = getattr(order, "created_at", None)
+    if isinstance(created, dt.datetime):  # Schwab's format, e.g. 2026-12-17T15:00:00+0000
+        utc = created if created.tzinfo else created.replace(tzinfo=dt.timezone.utc)
+        out["enteredTime"] = utc.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S%z")
+
+    # Fields a bot needs to read an order back and replace it without changing its terms.
+    expiration = getattr(order, "expiration", None)
+    tif = _enum_str(getattr(expiration, "time_in_force", None))
+    if tif == "DAY":
+        out["duration"] = "DAY"
+    elif tif == "GTD":
+        # Public has no GTC; the kit sends Schwab GTC as GTD, so it reads back as GTC.
+        out["duration"] = "GOOD_TILL_CANCEL"
+        exp_time = getattr(expiration, "expiration_time", None)
+        if exp_time is not None and hasattr(exp_time, "isoformat"):
+            out["cancelTime"] = exp_time.isoformat()
+    stop_price = getattr(order, "stop_price", None)
+    if stop_price is not None:
+        out["stopPrice"] = _f(stop_price)
+    session = _SCHWAB_SESSIONS.get(_enum_str(getattr(order, "equity_market_session", None)))
+    if session:
+        out["session"] = session
+    if getattr(order, "dry_run", False):
+        out["dryRun"] = True
+        if getattr(order, "replaced_by", None):
+            out["replacedBy"] = order.replaced_by
+    return out
 
 
 def preflight_to_schwab_preview(preflight: Any) -> dict[str, Any]:

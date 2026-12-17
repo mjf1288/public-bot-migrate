@@ -13,8 +13,8 @@
 > - Authenticate via `ApiKeyAuthConfig(api_secret_key=os.environ["PUBLIC_API_SECRET_KEY"])` — remove all Schwab OAuth callback/token file code.
 > - Use `InstrumentType.INDEX` for `SPX`, `XSP`, `NDX`, `VIX` and remember Public lists PM-settled `SPXW`/`NDXP` roots only.
 > - Use negative `limit_price` for multi-leg net credits on `MultilegOrderRequest` and `PreflightMultiLegRequest`.
-> - Route every order through `ExecutionGuard.submit_native_order(order_req, preflight_req)` so preflight runs before placement and dry-run is the default.
-> - Run `public-bot-migrate verify` and report the exact diff.
+> - Route every order through `ExecutionGuard.submit_native_order(order_req, preflight_req)` so preflight runs before placement and dry-run is the default. Cancel with `guard.cancel_order(order_id)`, replace with `guard.replace_native_order(order_id, order_req, preflight_req)`, and poll with `guard.get_order(order_id)`; never call the SDK's place/cancel/replace methods directly. A replacement needs a new `order_id`; if the guard raises `ReplaceIncompleteError`, read the original order before doing anything else.
+> - Run `public-bot-migrate verify` (it must print `[PASS]` with `broker_writes=0`) and report the exact diff.
 
 ## 3. MCP-Assisted Live Preflight Check (Claude Desktop / Claude Code + Public MCP)
 > Using the connected Public.com MCP server (`PublicDotCom/publicdotcom-mcp-server`):

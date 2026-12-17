@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 from public_api_sdk import OrderStatus
 
 PUBLIC_TO_SCHWAB_STATUS: dict[str, str] = {
@@ -15,7 +17,7 @@ PUBLIC_TO_SCHWAB_STATUS: dict[str, str] = {
     OrderStatus.REPLACED.value: "REPLACED",
     OrderStatus.REJECTED.value: "REJECTED",
     OrderStatus.EXPIRED.value: "EXPIRED",
-    OrderStatus.UNKNOWN.value: "WORKING",
+    OrderStatus.UNKNOWN.value: "UNKNOWN",
 }
 
 SCHWAB_TO_PUBLIC_STATUS: dict[str, OrderStatus] = {
@@ -42,6 +44,21 @@ def public_status_to_schwab(status: OrderStatus | str) -> str:
 
 
 def schwab_status_to_public(status: str) -> OrderStatus | None:
-    """Convert a Schwab status string/enum to a Public OrderStatus, or None if unmapped."""
+    """Convert a Schwab status string/enum to a Public OrderStatus, or None if unmapped.
+
+    For filtering orders, use public_statuses_for_schwab instead: it returns exactly the
+    Public statuses that read back as the given Schwab status.
+    """
     key = status.value if hasattr(status, "value") else str(status).upper()
     return SCHWAB_TO_PUBLIC_STATUS.get(key)
+
+
+def public_statuses_for_schwab(status: Any) -> list[OrderStatus]:
+    """Every Public status that reads back (via public_status_to_schwab) as ``status``.
+
+    WORKING gives [NEW, PARTIALLY_FILLED]; PENDING_CANCEL gives [QUEUED_CANCELLED,
+    PENDING_CANCEL]. A Schwab status that Public never reports (AWAITING_*, QUEUED,
+    ACCEPTED, PENDING_RECALL, ...) gives [], so a filter on it matches nothing.
+    """
+    key = str(getattr(status, "value", status)).upper()
+    return [OrderStatus(pub) for pub, schwab in PUBLIC_TO_SCHWAB_STATUS.items() if schwab == key]

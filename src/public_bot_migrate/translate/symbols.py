@@ -5,11 +5,11 @@ from __future__ import annotations
 import datetime as dt
 import re
 from dataclasses import dataclass
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 
 from public_api_sdk import InstrumentType
 
-from public_bot_migrate.exceptions import MigrationError
+from public_bot_migrate.exceptions import MigrationError, UnsupportedOrderError
 
 # Index underlyings supported on Public.com options / market data.
 PUBLIC_INDEX_SYMBOLS: frozenset[str] = frozenset({"SPX", "XSP", "NDX", "VIX", "RUT"})
@@ -26,6 +26,9 @@ _OSI_RE = re.compile(r"^([A-Z0-9]{1,6})\s*(\d{6})([CP])(\d{8})$")
 # Legacy tda-api: ROOT_MMDDYYCSTRIKE (e.g. SPY_121726P713 or SPY_121726P713.5)
 _TDA_OPTION_RE = re.compile(r"^([A-Z0-9]{1,6})_(\d{2})(\d{2})(\d{2})([CP])(\d+(?:\.\d+)?)$")
 
+# How far a strike may sit from the 0.001 OSI grid and still count as on it (float noise).
+_STRIKE_NOISE = Decimal("1e-6")
+
 
 @dataclass(frozen=True)
 class ParsedOptionSymbol:
@@ -36,7 +39,25 @@ class ParsedOptionSymbol:
 
     @property
     def strike_osi_digits(self) -> str:
-        scaled = int((self.strike * Decimal("1000")).quantize(Decimal("1")))
+        """The strike as OSI's 8 digits (strike x 1000).
+
+        OSI strikes are on a 0.001 grid. Rounding absorbs float noise (a strike written as
+        0.30000000000000004 is 0.300), but a strike that is really off the grid, such as
+        713.0005, is refused: rounding it would pick a neighbouring contract.
+        """
+        try:
+            scaled = int((self.strike * Decimal("1000")).quantize(Decimal("1")))
+        except InvalidOperation:
+            scaled = -1
+        if not 0 < scaled < 10**8:
+            raise UnsupportedOrderError(
+                f"Option strike {self.strike} does not fit an OSI symbol (0 < strike < 100000)."
+            )
+        if abs(self.strike - Decimal(scaled) / Decimal("1000")) > _STRIKE_NOISE:
+            raise UnsupportedOrderError(
+                f"Option strike {self.strike} is not on OSI's 0.001 strike grid.",
+                hint="Give the strike with at most 3 decimal places.",
+            )
         return f"{scaled:08d}"
 
     def to_public_osi(self, *, remap_pm_settled: bool = True) -> str:
@@ -64,18 +85,24 @@ def parse_option_symbol(symbol: str) -> ParsedOptionSymbol:
     m_osi = _OSI_RE.match(raw)
     if m_osi:
         root, yymmdd, right, strike_digits = m_osi.groups()
-        exp = dt.datetime.strptime(yymmdd, "%y%m%d").date()
+        try:
+            exp = dt.datetime.strptime(yymmdd, "%y%m%d").date()
+        except ValueError as exc:
+            raise UnsupportedOrderError(f"Option symbol {symbol!r} has an invalid date.") from exc
         strike = Decimal(strike_digits) / Decimal("1000")
         return ParsedOptionSymbol(root=root, expiration=exp, right=right, strike=strike)
 
     m_tda = _TDA_OPTION_RE.match(raw)
     if m_tda:
         root, mm, dd, yy, right, strike_str = m_tda.groups()
-        exp = dt.date(2000 + int(yy), int(mm), int(dd))
+        try:
+            exp = dt.date(2000 + int(yy), int(mm), int(dd))
+        except ValueError as exc:
+            raise UnsupportedOrderError(f"Option symbol {symbol!r} has an invalid date.") from exc
         strike = Decimal(strike_str)
         return ParsedOptionSymbol(root=root, expiration=exp, right=right, strike=strike)
 
-    raise MigrationError(f"Unrecognized option symbol format: {symbol!r}")
+    raise UnsupportedOrderError(f"Unrecognized option symbol format: {symbol!r}")
 
 
 def is_option_symbol(symbol: str) -> bool:

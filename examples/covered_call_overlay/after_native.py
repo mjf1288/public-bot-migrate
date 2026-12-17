@@ -24,11 +24,18 @@ from public_api_sdk import (
 from public_bot_migrate import ExecutionGuard, GuardConfig
 
 
+def first_account_if_unset(client: PublicApiClient) -> None:
+    """Use the first account when PUBLIC_ACCOUNT_ID is not set: the SDK needs an account for
+    account-scoped calls and does not pick one itself."""
+    if not client.config.default_account_number:
+        client.config.default_account_number = client.get_accounts().accounts[0].account_id
+
 def main() -> None:
     client = PublicApiClient(
         ApiKeyAuthConfig(api_secret_key=os.environ["PUBLIC_API_SECRET_KEY"]),
         config=PublicApiClientConfiguration(default_account_number=os.environ.get("PUBLIC_ACCOUNT_ID")),
     )
+    first_account_if_unset(client)
     guard = ExecutionGuard(client, GuardConfig.from_env())
 
     try:

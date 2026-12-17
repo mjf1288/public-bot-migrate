@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import argparse
-import runpy
+import signal
+import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 
 from public_bot_migrate.cli.scanner import scan_path
 from public_bot_migrate.cli.verifier import verify_script
@@ -34,14 +36,44 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Run against Public's live API with order placement hard-disabled (preflight only).",
     )
+    p_verify.add_argument(
+        "--timeout",
+        type=float,
+        default=300.0,
+        help="Stop and fail a script that runs longer than this many seconds (default 300).",
+    )
 
     p_run = sub.add_parser(
         "run",
         help="Run a migrated script (dry-run by default; set PUBLIC_LIVE=1 for live execution).",
     )
     p_run.add_argument("script", type=Path, help="Python script to execute.")
+    p_run.add_argument("args", nargs=argparse.REMAINDER, help="Arguments passed to the script.")
 
     return parser
+
+
+def _stop_on_signal(signum: int, _frame: object) -> None:
+    raise SystemExit(128 + signum)
+
+
+def _run_verify(args: argparse.Namespace) -> Any:
+    """verify_script, with SIGTERM and SIGHUP turned into an exit, so that verify stops the
+    bot's processes and cleans up on the way out (Ctrl-C already does, as KeyboardInterrupt)."""
+    previous = {}
+    for name in ("SIGTERM", "SIGHUP"):
+        sig = getattr(signal, name, None)  # no SIGHUP on Windows, where verify refuses to run
+        if sig is None:
+            continue
+        try:
+            previous[sig] = signal.signal(sig, _stop_on_signal)
+        except (ValueError, OSError):  # not the main thread, or not on this platform
+            pass
+    try:
+        return verify_script(args.script, live_preflight=args.live_preflight, timeout=args.timeout)
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -53,20 +85,21 @@ def main(argv: list[str] | None = None) -> int:
         return 1 if report.unsupported_count > 0 else 0
 
     if args.command == "verify":
-        res = verify_script(args.script, live_preflight=args.live_preflight)
+        res = _run_verify(args)
         status = "PASS" if res.passed else "FAIL"
         print(
             f"[{status}] {res.script} (mode={res.mode}, "
-            f"preflights={res.preflight_count}, live_orders_sent={res.placed_order_count})"
+            f"preflights={res.preflight_count}, simulated_orders={res.simulated_order_count}, "
+            f"broker_writes={res.broker_write_count})"
         )
         if res.error:
             print(f"  Error: {res.error}", file=sys.stderr)
-            return 1
-        return 0
+        return 0 if res.passed else 1
 
     if args.command == "run":
-        runpy.run_path(str(args.script), run_name="__main__")
-        return 0
+        # Exactly `python SCRIPT ARGS...` with this interpreter: the script's folder first on
+        # sys.path and sys.argv as the script expects, as under verify.
+        return subprocess.call([sys.executable, str(args.script), *args.args])
 
     return 2
 
