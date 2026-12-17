@@ -488,12 +488,15 @@ def easy_client(
     guard_config: GuardConfig | None = None,
     validity_minutes: int = 60,
     sdk_client: Any | None = None,
+    clock: Any | None = None,
     **ignored_kwargs: Any,
 ) -> SchwabCompatClient:
     """Drop-in replacement for schwab.auth.easy_client().
 
     Accepts and ignores Schwab OAuth arguments (api_key, app_secret, callback_url,
     token_path) so existing bot startup code works with a single import-line change.
+    ``clock`` is passed to the guard: a callable returning a timezone-aware datetime
+    (a naive one raises TypeError).
     """
     acct = account_id or os.environ.get("PUBLIC_ACCOUNT_ID") or os.environ.get("PUBLIC_COM_ACCOUNT_ID")
     if sdk_client is None:
@@ -507,6 +510,7 @@ def easy_client(
         sdk_client,
         default_account_id=acct,
         guard_config=guard_config,
+        clock=clock,
     )
 
 

@@ -92,7 +92,7 @@ def test_schwab_option_looking_symbol_is_an_option_and_equity_asset_type_is_refu
         "orderType": "LIMIT",
         "price": "10",
         "duration": "DAY",
-        "orderLegCollection": [{"instruction": "BUY", "quantity": 1, "instrument": instrument}],
+        "orderLegCollection": [{"instruction": "BUY_TO_OPEN", "quantity": 1, "instrument": instrument}],
     }
     if expected is None:
         with pytest.raises(UnsupportedOrderError, match="assetType EQUITY but its symbol"):

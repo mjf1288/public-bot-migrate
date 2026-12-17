@@ -15,7 +15,7 @@ broker, and any attempt is recorded and fails the run.
   ``schwab.client.Client``) is a proxy that blocks and records writes and counts
   preflights. Mock mode needs no network and never sees the user's key; live-preflight
   mode uses Public's real API for reads and preflights only.
-* ``PUBLIC_LIVE`` is forced off and every ``ExecutionGuard`` runs dry-run, without the
+* ``PUBLIC_LIVE`` is unset and every ``ExecutionGuard`` runs dry-run, without the
   0DTE time cutoff. A script that hard-codes ``live=True`` or sets ``PUBLIC_LIVE=1`` fails.
 * The parent waits for every process the script started (each guarded process records
   itself and its children), then reads the events they recorded and decides the verdict
@@ -406,7 +406,9 @@ def _child_env(config: dict[str, Any], live_preflight: bool, extra: tuple[str, .
     if env.get("PYTHONPATH"):
         pythonpath.append(env["PYTHONPATH"])
     env["PYTHONPATH"] = os.pathsep.join(pythonpath)
-    env["PUBLIC_LIVE"] = "0"
+    # Unset, not "0": a script that defaults PUBLIC_LIVE to "1" (os.environ.setdefault) must
+    # reach GuardConfig.from_env with that default, so verify sees it and fails the run.
+    env.pop("PUBLIC_LIVE", None)
     if not live_preflight:
         for name in SECRET_VARS:  # a mock run never sees the user's real key
             env[name] = MOCK_SECRET

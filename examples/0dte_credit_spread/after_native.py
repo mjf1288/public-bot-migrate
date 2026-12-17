@@ -29,6 +29,13 @@ UNDERLYING = os.environ.get("UNDERLYING", "SPY")  # "SPY", "XSP", or "SPX"
 WING_WIDTH = Decimal("30") if UNDERLYING.upper().lstrip("$") == "SPX" else Decimal("3")
 
 
+
+def first_account_if_unset(client: PublicApiClient) -> None:
+    """Use the first account when PUBLIC_ACCOUNT_ID is not set: the SDK needs an account for
+    account-scoped calls and does not pick one itself."""
+    if not client.config.default_account_number:
+        client.config.default_account_number = client.get_accounts().accounts[0].account_id
+
 def main() -> None:
     secret = os.environ["PUBLIC_API_SECRET_KEY"]
     account_id = os.environ.get("PUBLIC_ACCOUNT_ID")
@@ -37,6 +44,7 @@ def main() -> None:
         ApiKeyAuthConfig(api_secret_key=secret, validity_minutes=60),
         config=PublicApiClientConfiguration(default_account_number=account_id),
     )
+    first_account_if_unset(client)
     guard = ExecutionGuard(client, GuardConfig.from_env())
 
     try:

@@ -37,6 +37,8 @@ _INSTRUCTIONS: dict[str, tuple[Side, PositionEffect | None]] = {
     "SELL_TO_CLOSE": (Side.SELL, PositionEffect.CLOSE),
 }
 
+_OPTION_INSTRUCTIONS = frozenset({"BUY_TO_OPEN", "SELL_TO_OPEN", "BUY_TO_CLOSE", "SELL_TO_CLOSE"})
+
 _SINGLE_LEG_TYPES = {
     "MARKET": PriceType.MARKET,
     "LIMIT": PriceType.LIMIT,
@@ -425,7 +427,19 @@ def _parse_leg(leg: Any, index: int) -> LegIntent:
         )
     qty = _decimal(leg.get("quantity"), "quantity")
 
-    if asset_type == "OPTION" or (not asset_type and is_option_symbol(raw_symbol)):
+    is_option = asset_type == "OPTION" or (not asset_type and is_option_symbol(raw_symbol))
+    if is_option and instruction not in _OPTION_INSTRUCTIONS:
+        raise UnsupportedOrderError(
+            f"Schwab option leg {raw_symbol!r} has instruction {instruction}, which does not say "
+            "whether it opens or closes.",
+            hint="Use BUY_TO_OPEN, SELL_TO_OPEN, BUY_TO_CLOSE or SELL_TO_CLOSE for an option leg.",
+        )
+    if not is_option and instruction in _OPTION_INSTRUCTIONS:
+        raise UnsupportedOrderError(
+            f"Schwab equity leg {raw_symbol!r} has the option instruction {instruction}.",
+            hint="Use BUY, SELL, SELL_SHORT or BUY_TO_COVER for a stock or ETF leg.",
+        )
+    if is_option:
         return LegIntent(
             asset=AssetKind.OPTION,
             side=side,

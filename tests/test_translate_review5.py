@@ -539,8 +539,9 @@ def test_string_body_is_parsed_like_httpx() -> None:
 
 
 def test_option_chain_takes_datetime_bounds_like_schwab_py() -> None:
-    c = _client(MockPublicSdkClient(), live=False)
-    day = dt.date(2026, 12, 17)
+    sdk = MockPublicSdkClient(today=dt.date(2026, 12, 17))
+    c = _client(sdk, live=False)
+    day = sdk.today
     by_date = c.get_option_chain("SPY", from_date=day, to_date=day + dt.timedelta(days=7)).json()
     by_datetime = c.get_option_chain(
         "SPY",
@@ -549,7 +550,11 @@ def test_option_chain_takes_datetime_bounds_like_schwab_py() -> None:
     ).json()
     by_string = c.get_option_chain("SPY", from_date="2026-12-17", to_date="2026-12-24").json()
     assert by_datetime == by_date == by_string
-    assert sorted(by_date["callExpDateMap"]) == ["2026-12-17:0", "2026-12-18:1", "2026-12-24:7"]
+    request = types.SimpleNamespace(instrument=types.SimpleNamespace(symbol="SPY"))
+    listed = [dt.date.fromisoformat(e) for e in sdk.get_option_expirations(request).expirations]
+    week = [e for e in listed if day <= e <= day + dt.timedelta(days=7)]
+    expected = sorted(f"{e.isoformat()}:{(e - day).days}" for e in week)
+    assert sorted(by_date["callExpDateMap"]) == expected and "2026-12-24:7" in expected
 
 
 # --- 5: share quantities Public can take, never more than asked ---
@@ -598,3 +603,36 @@ def test_fractional_contracts_are_refused_single_and_in_a_combo() -> None:
 def test_option_quantity_is_not_touched_by_the_share_rule() -> None:
     t = build_public_order(parse_schwab_order(schwab_options.option_buy_to_open_limit(C1, 3, "1.00")))
     assert t.order_request.quantity == Decimal(3) and t.warnings == ()
+
+
+# --- the instruction must fit the leg's asset ---
+
+
+@pytest.mark.parametrize(
+    ("instruction", "symbol", "asset"),
+    [("BUY_TO_OPEN", "SPY", "EQUITY"), ("SELL_TO_CLOSE", "AAPL", "EQUITY"),
+     ("BUY", "SPY   261218P00600000", "OPTION"), ("SELL", "SPY   261218P00600000", "OPTION")],
+)
+def test_an_instruction_that_does_not_fit_the_leg_is_refused(
+    instruction: str, symbol: str, asset: str
+) -> None:
+    spec = {
+        "orderType": "LIMIT", "session": "NORMAL", "duration": "DAY", "price": "1.00",
+        "orderStrategyType": "SINGLE",
+        "orderLegCollection": [
+            {"instruction": instruction, "quantity": 1, "instrument": {"symbol": symbol, "assetType": asset}},
+        ],
+    }
+    with pytest.raises(UnsupportedOrderError, match="instruction"):
+        translate_schwab_order(spec)
+
+
+def test_easy_client_passes_its_clock_to_the_guard() -> None:
+    from public_bot_migrate import easy_client
+
+    when = dt.datetime(2026, 12, 17, 15, 0, tzinfo=dt.timezone.utc)
+    c = easy_client(sdk_client=MockPublicSdkClient(), account_id="ACC123456", clock=lambda: when)
+    assert c.guard.now() == when
+    with pytest.raises(TypeError, match="timezone-aware"):
+        easy_client(sdk_client=MockPublicSdkClient(), account_id="ACC123456", clock=dt.datetime.now)
+

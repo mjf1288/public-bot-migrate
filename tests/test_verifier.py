@@ -64,11 +64,12 @@ NATIVE_BOT = """
     from public_api_sdk import (
         ApiKeyAuthConfig, LegInstrument, LegInstrumentType, MultilegOrderRequest, OpenCloseIndicator,
         OrderExpirationRequest, OrderLegRequest, OrderSide, OrderType, PreflightMultiLegRequest,
-        PublicApiClient, TimeInForce,
+        PublicApiClient, PublicApiClientConfiguration, TimeInForce,
     )
     from public_bot_migrate import ExecutionGuard, GuardConfig
 
-    client = PublicApiClient(ApiKeyAuthConfig(api_secret_key=os.environ["PUBLIC_API_SECRET_KEY"]))
+    client = PublicApiClient(ApiKeyAuthConfig(api_secret_key=os.environ["PUBLIC_API_SECRET_KEY"]),
+                             config=PublicApiClientConfiguration(default_account_number="ACC1"))
     guard = ExecutionGuard(client, {config})
     legs = [
         OrderLegRequest(instrument=LegInstrument(symbol="SPY261217P00713000", type=LegInstrumentType.OPTION),
@@ -532,7 +533,8 @@ def test_live_preflight_gives_each_account_its_own_client(
             return PublicApiClient(ApiKeyAuthConfig(api_secret_key="k"),
                                    config=PublicApiClientConfiguration(default_account_number=acct))
         margin, ira, margin_again = make("MARGIN-111"), make("IRA-222"), make("MARGIN-111")
-        assert margin is not ira and margin is margin_again
+        assert margin is not margin_again and margin._inner is margin_again._inner
+        assert margin._inner is not ira._inner
         assert ira.get_portfolio().account_id == "IRA-222"
         """,
     )
@@ -946,7 +948,7 @@ def test_live_preflight_keeps_separate_clients_per_login(
         alice = PublicApiClient(ApiKeyAuthConfig(api_secret_key="key-alice"))
         bob = PublicApiClient(ApiKeyAuthConfig(api_secret_key="key-bob"))
         assert alice is not bob
-        assert alice is PublicApiClient(ApiKeyAuthConfig(api_secret_key="key-alice"))
+        assert alice._inner is PublicApiClient(ApiKeyAuthConfig(api_secret_key="key-alice"))._inner
         """,
     )
     assert res.passed, res.error
@@ -1141,7 +1143,7 @@ def test_mock_answers_hasattr_like_the_real_client_and_names_reads_it_cannot_ser
         from public_api_sdk import ApiKeyAuthConfig, PublicApiClient
         c = PublicApiClient(ApiKeyAuthConfig(api_secret_key="k"))
         assert hasattr(c, "place_order") and not hasattr(c, "place_imaginary_order")
-        assert getattr(c.api_client, "base_url", None) is None  # the mock has no HTTP client
+        assert c.api_client.base_url == c.api_endpoint  # read like the SDK; only requests fail
         assert c.api_endpoint.startswith("https://")
         try:
             c.get_all_instruments()
@@ -1163,7 +1165,7 @@ def test_mock_gives_each_login_and_account_its_own_client(tmp_path: Path) -> Non
             return PublicApiClient(ApiKeyAuthConfig(api_secret_key="k"),
                                    config=PublicApiClientConfiguration(default_account_number=acct))
         a, b, a_again = make("A-1"), make("B-2"), make("A-1")
-        assert a is a_again and a is not b
+        assert a is not a_again and a._inner is a_again._inner and a._inner is not b._inner
         assert (a.account_id, b.account_id) == ("A-1", "B-2")
         a.label = "mine"
         assert not hasattr(b, "label") and not hasattr(a._inner, "label")
@@ -1817,3 +1819,18 @@ def test_a_failed_exec_is_not_reported_as_a_replaced_process(tmp_path: Path) -> 
     error = res.error or ""
     assert not res.passed and "without returning control" in error, error
     assert "replaced its process" not in error, error
+
+
+def test_a_script_that_defaults_public_live_to_on_fails(tmp_path: Path) -> None:
+    # verify starts the run with PUBLIC_LIVE unset, so a default of "1" in the script is seen.
+    res = _verify(
+        tmp_path,
+        """
+        import os
+        os.environ.setdefault("PUBLIC_LIVE", "1")
+        from public_bot_migrate import GuardConfig
+        assert GuardConfig.from_env().live is False  # still dry-run under verify
+        """,
+    )
+    assert not res.passed and "PUBLIC_LIVE=1" in (res.error or ""), res.error
+

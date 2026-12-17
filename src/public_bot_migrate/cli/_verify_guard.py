@@ -898,7 +898,7 @@ _ENV_CLEARING: dict[str, tuple[frozenset[str], frozenset[str]]] = {
 _RUNNERS = frozenset({"uv", "poetry", "pipenv", "pdm", "hatch", "conda", "mamba", "rye", "pixi"})
 PUBLIC_LIVE_LAUNCH_VIOLATION = (
     "the script set PUBLIC_LIVE=1 before starting a process (verify started that process with "
-    "PUBLIC_LIVE=0, so it ran dry-run); leave PUBLIC_LIVE to the person who runs the bot"
+    "PUBLIC_LIVE unset, so it ran dry-run); leave PUBLIC_LIVE to the person who runs the bot"
 )
 
 
@@ -934,7 +934,7 @@ def _env_items(env: Any) -> dict[str, str]:
 
 def _check_public_live(env: Any) -> None:
     """Record a violation if ``env`` turns live trading on the way GuardConfig.from_env reads
-    it. verify starts the run with PUBLIC_LIVE=0, so only the script can have set it."""
+    it. verify starts the run with PUBLIC_LIVE unset, so only the script can have set it."""
     value = _env_get(env, "PUBLIC_LIVE")
     if value is not None and value.strip() == "1":
         _violation(PUBLIC_LIVE_LAUNCH_VIOLATION)
@@ -942,10 +942,10 @@ def _check_public_live(env: Any) -> None:
 
 def _repair_env(env: MutableMapping[Any, Any], *, putenv: bool = False) -> None:
     """Put verify's settings back into an environment the script built or edited: the
-    startup hook first on PYTHONPATH, the run's Python first on PATH, PUBLIC_LIVE=0, in mock
+    startup hook first on PYTHONPATH, the run's Python first on PATH, PUBLIC_LIVE unset, in mock
     mode a key that is not the user's, and no variable that makes a venv's Python skip its
     startup. ``putenv`` also writes them to this process's C environment (``os.environ``).
-    PUBLIC_LIVE=1 found here is recorded as a violation before it is reset."""
+    PUBLIC_LIVE=1 found here is recorded as a violation before it is removed."""
     st = _state
     if st is None:
         return
@@ -966,7 +966,7 @@ def _repair_env(env: MutableMapping[Any, Any], *, putenv: bool = False) -> None:
             else:
                 os.putenv(name, value)
 
-    put("PUBLIC_LIVE", "0")
+    put("PUBLIC_LIVE", None)  # unset: GuardConfig.from_env then reads dry-run
     if st.mode == "mock":
         for name in SECRET_VARS:
             put(name, MOCK_SECRET)
@@ -1833,7 +1833,9 @@ def install(config: Mapping[str, Any], startup_modules: frozenset[str] | None = 
             )
             if mode == "mock":
                 account = account or _inner_of(sdk).account_id
-        return SchwabCompatClient(sdk, default_account_id=account, guard_config=cfg)
+        return SchwabCompatClient(
+            sdk, default_account_id=account, guard_config=cfg, clock=kwargs.get("clock")
+        )
 
     for module in (public_api_sdk, sdk_client_mod, compat_mod):
         setattr(module, "PublicApiClient", public_client_cls)
@@ -1921,15 +1923,24 @@ def _install_schwab_guards(easy_client: Any) -> None:
 
 def summary() -> dict[str, Any]:
     """Counts for this process, reported by the verify child at the end of the script."""
-    from public_bot_migrate.guard.engine import shared_simulated_book
+    import threading
+
+    from public_bot_migrate.guard.engine import _BOOK_LOCK_ATTR, _shared, shared_simulated_book
 
     state = _state
     if state is None:
         return {}
-    books = {id(b): b for b in (shared_simulated_book(p) for p in state.proxies)}
-    simulated = sum(
-        1 for book in books.values() for sim in book.values() if sim.translated is not None
-    )
+    simulated = 0
+    seen: set[int] = set()
+    for proxy in state.proxies:
+        book = shared_simulated_book(proxy)
+        if id(book) in seen:
+            continue
+        seen.add(id(book))
+        # A bot thread may still be placing: count a copy taken under the book's own lock.
+        with _shared(proxy, _BOOK_LOCK_ATTR, threading.Lock):
+            orders = list(book.values())
+        simulated += sum(1 for sim in orders if sim.translated is not None)
     return {
         "simulated_orders": simulated,
         "placed_orders": sum(len(getattr(m, "placed_orders", ())) for m in state.mocks),
