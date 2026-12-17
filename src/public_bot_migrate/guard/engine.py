@@ -62,9 +62,16 @@ _DEAD_STATUSES = frozenset({"CANCELLED", "EXPIRED", "REJECTED"})
 _TERMINAL_STATUSES = frozenset({"CANCELLED", "EXPIRED", "REJECTED", "FILLED", "REPLACED"})
 
 _BOOK_ATTR = "_public_bot_migrate_simulated_orders"
+_BOOK_LOCK_ATTR = "_public_bot_migrate_simulated_orders_lock"
 _TICKS_ATTR = "_public_bot_migrate_rate_ticks"
 _RATE_LOCK_ATTR = "_public_bot_migrate_rate_lock"
 _PLACED_ATTR = "_public_bot_migrate_recent_live_ids"
+_CONFIRMED_ATTR = "_public_bot_migrate_confirmed_live_ids"
+_REPLACES_ATTR = "_public_bot_migrate_replaces"
+
+_CLOCK_MESSAGE = (
+    "clock must return a timezone-aware datetime, e.g. lambda: datetime.now(timezone.utc)"
+)
 
 # Public indexes a new order asynchronously; get_order can 404 for a moment after placement.
 _READ_AFTER_PLACE_RETRY_S = 3.0
@@ -120,8 +127,8 @@ class SimulatedOrder:
     closed_at: dt.datetime | None = None
 
     def __post_init__(self) -> None:
-        # Stored times are aware UTC (a naive one is taken as UTC), so views from an injected
-        # naive clock and real orders' aware times can be compared and sorted together.
+        # Stored times are aware UTC (a naive time read from the broker is taken as UTC), so
+        # views stamped by the guard's clock and real orders' times sort together.
         self.created_at = _as_utc(self.created_at)
         self.closed_at = _as_utc(self.closed_at)
 
@@ -205,6 +212,65 @@ def _book_key(order_id: str, account_id: str | None) -> BookKey:
     return (account_id or "", order_id)
 
 
+def _find_in(
+    book: dict[BookKey, SimulatedOrder], order_id: str, account_id: str | None
+) -> SimulatedOrder | None:
+    """The view of ``order_id`` in ``book`` (a copy, or the book under its lock): the one for
+    ``account_id``, or with no account the most recently created one."""
+    if account_id:
+        return book.get((account_id, order_id)) or book.get(("", order_id))
+    matches = [sim for (_, oid), sim in book.items() if oid == order_id]
+    return max(matches, key=lambda s: _sort_time(s.created_at)) if matches else None
+
+
+ReplaceKey = tuple[bool, str, str]  # (live, account_id or "", original order_id)
+
+
+def _same_original(a: ReplaceKey, b: ReplaceKey) -> bool:
+    """True when two keys name the same original: same mode and order_id, and the same
+    account, or no account on one side (the client's default account)."""
+    return a[0] == b[0] and a[2] == b[2] and (a[1] == b[1] or not a[1] or not b[1])
+
+
+class _ReplaceRegistry:
+    """Replaces of one SDK client's orders, shared by every guard on that client.
+
+    ``in_flight`` maps an original with a replace in progress to the replacement's order_id.
+    ``consumed`` maps an original that a finished cancel-then-place replaced (the original
+    is cancelled) to its replacement's order_id. Dry-run and live keep separate entries,
+    because a dry-run replace leaves the real order working. Both are changed only under
+    ``lock``, which is never held across a broker call.
+    """
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.in_flight: dict[ReplaceKey, str] = {}
+        self.consumed: dict[ReplaceKey, str] = {}
+
+    def begin(self, key: ReplaceKey, replacement_id: str) -> tuple[str, str] | None:
+        """Mark ``key`` as being replaced, or return (why, replacement order_id) when it is
+        being replaced already or was consumed by a finished cancel-then-place."""
+        with self.lock:
+            for other, rid in self.consumed.items():
+                if _same_original(key, other):
+                    return "consumed", rid
+            for other, rid in self.in_flight.items():
+                if _same_original(key, other):
+                    return "in_flight", rid
+            self.in_flight[key] = replacement_id
+            return None
+
+    def consume(self, key: ReplaceKey, replacement_id: str) -> None:
+        """Record that a finished cancel-then-place replaced ``key`` with ``replacement_id``."""
+        with self.lock:
+            self.consumed[key] = replacement_id
+
+    def end(self, key: ReplaceKey) -> None:
+        """The replace of ``key`` finished, whatever its outcome."""
+        with self.lock:
+            self.in_flight.pop(key, None)
+
+
 class ExecutionGuard:
     """Wraps any PublicApiClient (or mock) with deterministic pre-trade safety checks."""
 
@@ -218,7 +284,10 @@ class ExecutionGuard:
     ) -> None:
         self.sdk = sdk_client
         self.config = config or GuardConfig.from_env()
+        # ``clock`` must return a timezone-aware datetime. It is called once here, so a clock
+        # that returns a naive one (datetime.now() does) fails now, before any order.
         self._clock = clock or (lambda: dt.datetime.now(dt.timezone.utc))
+        self.now()
         self._sleep = sleeper or time.sleep
         if self.config.audit_log_path:
             # Fail here, before any live write, if the audit log cannot be written.
@@ -226,11 +295,19 @@ class ExecutionGuard:
             with self.config.audit_log_path.open("a", encoding="utf-8"):
                 pass
         self.simulated_orders: dict[BookKey, SimulatedOrder] = shared_simulated_book(sdk_client)
+        # Threads of one bot share the book, so they share the lock taken for every insert,
+        # update and scan of it.
+        self._book_lock: threading.Lock = _shared(sdk_client, _BOOK_LOCK_ATTR, threading.Lock)
         self._recent_timestamps: deque[float] = _shared(sdk_client, _TICKS_ATTR, deque)
         # Guards on one client share the rate limit, so they share the lock that makes its
         # check-and-count one step for threads placing at the same time.
         self._rate_lock: threading.Lock = _shared(sdk_client, _RATE_LOCK_ATTR, threading.Lock)
+        # order_id -> monotonic time of its last live send by this process.
         self._recent_live_ids: dict[str, float] = _shared(sdk_client, _PLACED_ATTR, dict)
+        # order_id -> True once Public was seen to have an order under it (the place
+        # succeeded, or a lookup found it), False while that is uncertain.
+        self._confirmed_live_ids: dict[str, bool] = _shared(sdk_client, _CONFIRMED_ATTR, dict)
+        self._replaces: _ReplaceRegistry = _shared(sdk_client, _REPLACES_ATTR, _ReplaceRegistry)
 
     @property
     def _live(self) -> bool:
@@ -253,20 +330,22 @@ class ExecutionGuard:
         return self._broker_get_order(order_id, kwargs)
 
     def now(self) -> dt.datetime:
-        """The guard's clock, as aware UTC (a naive clock value is taken as UTC). Dry-run
-        orders are stamped with it."""
-        value: dt.datetime = _as_utc(self._clock())
-        return value
+        """The guard's clock, as aware UTC. It stamps dry-run orders and audit records and
+        decides the 0DTE cutoff. A clock that returns a naive datetime (or no datetime)
+        raises TypeError; every rule calls this before anything is sent."""
+        value = self._clock()
+        if not isinstance(value, dt.datetime) or value.utcoffset() is None:
+            raise TypeError(f"{_CLOCK_MESSAGE}; got {value!r}.")
+        return value.astimezone(_UTC)
 
     def simulated_order_ids(self, account_id: str | None = None) -> list[str]:
         """Ids of the dry-run views this guard would serve for ``account_id``, newest first
         by the created_at each view reports (a real order's own creation time for a real
         order cancelled or replaced in dry-run)."""
-        visible = [
-            sim
-            for (_, oid), sim in self.simulated_orders.items()
-            if self._lookup(oid, account_id) is sim
-        ]
+        if self._live:
+            return []  # a live guard serves no dry-run views
+        book = self._book_copy()
+        visible = [sim for (_, oid), sim in book.items() if _find_in(book, oid, account_id) is sim]
         visible.sort(key=lambda s: _sort_time(s.created_at), reverse=True)
         return list(dict.fromkeys(s.order_id for s in visible))
 
@@ -276,11 +355,24 @@ class ExecutionGuard:
         return self._find(order_id, account_id)
 
     def _find(self, order_id: str, account_id: str | None) -> SimulatedOrder | None:
-        book = self.simulated_orders
-        if account_id:
-            return book.get((account_id, order_id)) or book.get(("", order_id))
-        matches = [sim for (_, oid), sim in book.items() if oid == order_id]
-        return max(matches, key=lambda s: _sort_time(s.created_at)) if matches else None
+        with self._book_lock:
+            return _find_in(self.simulated_orders, order_id, account_id)
+
+    def _book_copy(self) -> dict[BookKey, SimulatedOrder]:
+        with self._book_lock:
+            return dict(self.simulated_orders)
+
+    def _book_put(self, key: BookKey, sim: SimulatedOrder) -> None:
+        with self._book_lock:
+            self.simulated_orders[key] = sim
+
+    def _remember_live_id(self, order_id: str, *, confirmed: bool) -> None:
+        """Remember an order_id this process sent live. ``confirmed`` means Public was seen
+        to have an order under it; once confirmed, an id stays confirmed."""
+        self._recent_live_ids[order_id] = time.monotonic()
+        self._confirmed_live_ids[order_id] = confirmed or self._confirmed_live_ids.get(
+            order_id, False
+        )
 
     def _broker_get_order(self, order_id: str, kwargs: dict[str, Any]) -> Any:
         """sdk.get_order, retrying the brief 404 Public gives right after a live placement."""
@@ -320,16 +412,27 @@ class ExecutionGuard:
         """Validate limits, run preflight, and submit only if PUBLIC_LIVE=1.
 
         Public treats a reused order_id as the same order. Dry-run therefore simulates a new
-        order only when the id is unused: in the simulated book, among this session's live
-        orders, and at Public (a read-only get_order). Live, an id already placed this session
-        is read back after the place, and a warning says when no new order resulted.
+        order only when the id is unused: in the simulated book, among this process's live
+        orders, and at Public (a read-only get_order before the simulated place). Live, the
+        order is read back once after the place, and a warning (also emitted as a
+        RuntimeWarning) says no new order was placed when:
+
+        * this process already saw Public accept an order under the id; or
+        * Public's order under the id was created before this submit started (allowing for
+          clock skew), or is finished and gives no creation time. This covers an id used in an
+          earlier session, and an id whose earlier send in this process was uncertain.
+
+        A failed read-back gives no warning (for an id this process sent before, a warning
+        says the check could not run) and never fails the placement.
 
         When a live placement raises, the guard looks for the order under its order_id. If
-        Public has it, it is returned as placed, with a warning. If not, a definite refusal
-        (a 4xx other than 408 and 429) is re-raised as is. Any other error is ambiguous: the
-        guard re-sends once under the same order_id (Public treats that as the same order,
-        so it cannot create a second one), and if that fails too it raises
-        PlacementUncertainError, which carries the order_id.
+        Public has it, it is returned as placed, with a warning; that includes an order that
+        is already cancelled, expired or rejected but filled in part. If not, a definite
+        refusal (a 4xx other than 408 and 429) is re-raised as is, unless the lookup itself
+        failed: then it raises PlacementUncertainError without re-sending. Any other error is
+        ambiguous: the guard re-sends once under the same order_id (Public treats that as the
+        same order, so it cannot create a second one), and if that fails too it raises
+        PlacementUncertainError. Both carry the order_id.
         """
         kwargs = {"account_id": account_id} if account_id else {}
         preflight_resp = self._validate(translated, account_id=account_id)
@@ -367,6 +470,7 @@ class ExecutionGuard:
             )
 
         used_before = translated.order_id in self._recent_live_ids
+        confirmed_before = self._confirmed_live_ids.get(translated.order_id, False)
         submit_started = _wall_now()
         try:
             resp = self._place(translated, account_id=account_id)
@@ -376,9 +480,9 @@ class ExecutionGuard:
             )
             return self._recover_failed_place(translated, preflight_resp, account_id, kwargs, exc)
         new_id = getattr(resp, "order_id", None) or translated.order_id
-        self._recent_live_ids[new_id] = time.monotonic()
-        reuse_warnings = (
-            self._reused_id_warnings(new_id, submit_started, kwargs) if used_before else ()
+        self._remember_live_id(new_id, confirmed=True)
+        reuse_warnings = self._reused_id_warnings(
+            new_id, submit_started, kwargs, used_before=used_before, confirmed=confirmed_before
         )
         audit_warnings = self._audit_after_write(
             action="live_order_submitted",
@@ -425,25 +529,46 @@ class ExecutionGuard:
         )
 
     def _reused_id_warnings(
-        self, order_id: str, submitted_at: dt.datetime, kwargs: dict[str, Any]
+        self,
+        order_id: str,
+        submitted_at: dt.datetime,
+        kwargs: dict[str, Any],
+        *,
+        used_before: bool,
+        confirmed: bool,
     ) -> tuple[str, ...]:
-        """After a live place under an order_id already used this session: a warning when
-        Public answered with the earlier order (terminal, or created before this submit)."""
+        """After a successful live place: a warning when Public answered with an existing
+        order under ``order_id`` rather than placing a new one (see submit_translated).
+
+        ``used_before`` says this process sent the id live before, and ``confirmed`` that it
+        saw Public accept an order under it. An id this process never sent is read once (a
+        404 or a failed read means a new order, and gives no warning)."""
         try:
-            order = self._broker_get_order(order_id, kwargs)
-        except Exception as exc:  # noqa: BLE001 - cannot check: say so
-            return (
-                f"order_id {order_id} was already used this session, and reading it back to check "
-                f"whether Public placed a new order failed ({type(exc).__name__}: {exc}). Public "
-                "treats a reused order_id as the same order.",
-            )
-        status = _status_str(getattr(order, "status", ""))
-        created = _utc_or_none(getattr(order, "created_at", None))
-        if status in _TERMINAL_STATUSES or (
-            created is not None and created < submitted_at - _CLOCK_SKEW
-        ):
-            return (_ID_ALREADY_USED.format(order_id=order_id, status=status or "UNKNOWN"),)
-        return ()
+            if used_before:
+                order = self._broker_get_order(order_id, kwargs)
+            else:
+                order = self.sdk.get_order(order_id=order_id, **kwargs)
+        except Exception as exc:  # noqa: BLE001 - cannot check: say so when it matters
+            if confirmed:
+                message = (
+                    f"order_id {order_id} was already used; Public treats it as the same order, so "
+                    f"no new order was placed (reading it back failed: {type(exc).__name__}: {exc})."
+                )
+            elif used_before:
+                return (
+                    f"order_id {order_id} was already used this session, and reading it back to "
+                    f"check whether Public placed a new order failed ({type(exc).__name__}: "
+                    f"{exc}). Public treats a reused order_id as the same order.",
+                )
+            else:
+                return ()
+        else:
+            if not confirmed and not _predates(order, submitted_at):
+                return ()
+            status = _status_str(getattr(order, "status", "")) or "UNKNOWN"
+            message = _ID_ALREADY_USED.format(order_id=order_id, status=status)
+        _safe_warn(message, stacklevel=4)  # seen even by a bot that never reads GuardResult
+        return (message,)
 
     def _probe(
         self, order_id: str, kwargs: dict[str, Any]
@@ -473,8 +598,11 @@ class ExecutionGuard:
         if not definite:
             # It may have reached Public: retry the brief 404 while looking for it, and
             # remember the id so a replace never reuses it.
-            self._recent_live_ids[order_id] = time.monotonic()
+            self._remember_live_id(order_id, confirmed=False)
         found, read_error = self._probe(order_id, kwargs)
+        if found is not None:
+            # Public has an order under this id, dead or not: re-sending it places nothing.
+            self._remember_live_id(order_id, confirmed=True)
         status = _status_str(getattr(found, "status", ""))
         audit = {
             "order_id": order_id,
@@ -491,10 +619,19 @@ class ExecutionGuard:
         )
         self._audit_after_write(action="live_order_probe", submitted=False, reason=outcome, **audit)
         if found is not None and status not in _DEAD_STATUSES:
-            self._recent_live_ids[order_id] = time.monotonic()
             note = (
                 f"Placing order {order_id} raised {type(exc).__name__}: {exc}, but Public has the "
                 f"order (status {status or 'UNKNOWN'}), so it is reported as placed."
+            )
+            return self._placed_despite_error(translated, preflight_resp, found, note, audit)
+        if found is not None and _filled(found) > 0:
+            # It ended, but only after part of it filled: the position changed, so it must not
+            # look like a placement that failed (a bot would place it again).
+            filled = getattr(found, "filled_quantity", None)
+            note = (
+                f"Placing order {order_id} raised {type(exc).__name__}: {exc}, but Public has the "
+                f"order: it is {status} with {filled} filled before it ended, so it is reported "
+                "as placed. Nothing more of it will fill."
             )
             return self._placed_despite_error(translated, preflight_resp, found, note, audit)
         if found is not None or (definite and read_error is None):
@@ -506,11 +643,20 @@ class ExecutionGuard:
             self._audit_after_write(action="live_order_refused", submitted=False, reason=why, **audit)
             raise exc
         if definite:
+            # Public refused this request, but an earlier attempt (before the SDK's retries)
+            # may have been accepted, and the lookup that would tell could not run.
             self._audit_after_write(
                 action="live_order_uncertain", submitted=False, reason=outcome, **audit
             )
             raise PlacementUncertainError(
-                order_id, exc, detail=f"Looking for it afterwards failed: {outcome}."
+                order_id,
+                exc,
+                detail=(
+                    f"Public refused this request, but looking for the order afterwards failed "
+                    f"({type(read_error).__name__}: {read_error}), so an earlier attempt that "
+                    "Public accepted before the SDK retried cannot be ruled out."
+                ),
+                resent=False,
             ) from exc
         # Ambiguous and not found: re-send once under the same order_id. Public treats a
         # reused order_id as the same order, so this cannot create a second order.
@@ -530,9 +676,10 @@ class ExecutionGuard:
                 order_id,
                 again,
                 detail=(
-                    f"The first attempt raised {type(exc).__name__}: {exc}; Public had no order "
-                    "under that order_id afterwards, and re-sending it once failed as well."
+                    f"The first attempt raised {type(exc).__name__}: {exc}, and Public had no "
+                    "order under that order_id afterwards."
                 ),
+                resent=True,
             ) from again
         note = (
             f"Placing order {order_id} raised {type(exc).__name__}: {exc}, and Public had no "
@@ -550,7 +697,7 @@ class ExecutionGuard:
         audit: dict[str, Any],
     ) -> GuardResult:
         new_id = getattr(response, "order_id", None) or translated.order_id
-        self._recent_live_ids[new_id] = time.monotonic()
+        self._remember_live_id(new_id, confirmed=True)
         _safe_warn(note)  # Path A bots see no GuardResult: tell them through warnings
         audit_warnings = self._audit_after_write(
             action="live_order_submitted",
@@ -606,15 +753,21 @@ class ExecutionGuard:
     # --- Cancel ---
 
     def cancel_order(self, order_id: str, *, account_id: str | None = None) -> GuardResult:
-        """Cancel an order. Dry-run never cancels a real order at the broker."""
+        """Cancel an order. Dry-run never cancels a real order at the broker.
+
+        A dry-run cancel of an id that is neither a dry-run order nor an order Public returns
+        (get_order only sees the last 30 days) warns, in GuardResult.warnings and as a
+        RuntimeWarning, that the live cancel may raise NotFoundError."""
         kwargs = {"account_id": account_id} if account_id else {}
         sim = self._lookup(order_id, account_id)
         if not self._live:
             warnings: tuple[str, ...] = ()
             if sim is not None:
-                if sim.status not in _TERMINAL_STATUSES:
-                    sim.status = "CANCELLED"
-                    sim.closed_at = self.now()
+                now = self.now()
+                with self._book_lock:
+                    if sim.status not in _TERMINAL_STATUSES:
+                        sim.status = "CANCELLED"
+                        sim.closed_at = now
                 action = "dry_run_cancel_simulated"
             else:
                 action = "dry_run_cancel_blocked"
@@ -628,12 +781,13 @@ class ExecutionGuard:
                         f"Public returned no order {order_id} from the last 30 days; a live "
                         "cancel of an unknown id may raise NotFoundError.",
                     )
+                    _safe_warn(warnings[0])  # Path A bots see no GuardResult
                 except Exception:  # noqa: BLE001 - unreadable: just block
                     real = None
                 real_status = _status_str(getattr(real, "status", ""))
                 if real is not None and real_status not in _TERMINAL_STATUSES:
                     now = self.now()
-                    self.simulated_orders[_book_key(order_id, account_id)] = SimulatedOrder(
+                    self._book_put(_book_key(order_id, account_id), SimulatedOrder(
                         order_id=order_id,
                         status="CANCELLED",
                         created_at=_utc_or_none(getattr(real, "created_at", None)) or now,
@@ -642,7 +796,7 @@ class ExecutionGuard:
                         at_broker=True,
                         bracket_id=getattr(real, "bracket_id", None),
                         closed_at=now,
-                    )
+                    ))
             self._write_audit(
                 action=action,
                 order_id=order_id,
@@ -711,9 +865,54 @@ class ExecutionGuard:
         Once the cancel has been sent, any stop raises ReplaceIncompleteError, never
         GuardRejectedError (which always means nothing was sent).
 
+        One order is replaced by one call at a time, across every guard on the SDK client:
+        a replace of an order that another call is still replacing is refused with
+        GuardRejectedError before anything is sent, because two cancel-then-place replaces
+        running at once could both place. So is a replace of an order that a finished
+        cancel-then-place in this process already replaced; replace the replacement instead.
+
         Dry-run takes the same decisions and records the outcome in the simulated book
         without touching the broker.
         """
+        key: ReplaceKey = (self._live, account_id or "", existing_order_id)
+        busy = self._replaces.begin(key, translated.order_id)
+        if busy is not None:
+            why, replacement_id = busy
+            if why == "consumed":
+                self._reject(
+                    f"Order {existing_order_id} was already replaced by order {replacement_id} "
+                    "(cancel-then-place), so it is cancelled. Replace order "
+                    f"{replacement_id} instead. Nothing was sent.",
+                    order_id=existing_order_id,
+                    translated=translated,
+                )
+            self._reject(
+                f"Another replace of order {existing_order_id} is still in progress (replacement "
+                f"order_id {replacement_id}). Two replaces of one order at once could leave two "
+                "orders working. Nothing was sent.",
+                order_id=existing_order_id,
+                translated=translated,
+            )
+        try:
+            result = self._replace(
+                existing_order_id, translated, account_id=account_id,
+                raise_on_dry_run=raise_on_dry_run,
+            )
+            if result.replace_mode == REPLACE_CANCEL_THEN_PLACE:
+                self._replaces.consume(key, result.order_id)
+            return result
+        finally:
+            self._replaces.end(key)
+
+    def _replace(
+        self,
+        existing_order_id: str,
+        translated: TranslatedOrder,
+        *,
+        account_id: str | None,
+        raise_on_dry_run: bool,
+    ) -> GuardResult:
+        """replace_translated, once the original is marked as being replaced."""
         preflight_resp = self._validate(translated, account_id=account_id)
         kwargs = {"account_id": account_id} if account_id else {}
 
@@ -903,11 +1102,13 @@ class ExecutionGuard:
             if not definite:
                 # It may have reached Public, perhaps on an attempt before the SDK's retries:
                 # retry the brief 404 while looking for it.
-                self._recent_live_ids[new_id] = time.monotonic()
+                self._remember_live_id(new_id, confirmed=False)
             placed, read_error = self._probe(new_id, kwargs)
+            if placed is not None:
+                # Public has an order under this id, dead or not: re-sending it places nothing.
+                self._remember_live_id(new_id, confirmed=True)
             placed_status = _status_str(getattr(placed, "status", ""))
             if placed is not None and placed_status not in _DEAD_STATUSES:
-                self._recent_live_ids[new_id] = time.monotonic()
                 stale = _stale_replacement(placed, new_id, cancel_sent_at)
                 if stale:
                     self._incomplete(existing_order_id, translated, stale)
@@ -917,7 +1118,15 @@ class ExecutionGuard:
                 )
                 _safe_warn(note)  # Path A bots see no GuardResult: tell them through warnings
                 return placed, new_id, (note,)
-            if placed is not None:
+            if placed is not None and _filled(placed) > 0:
+                reason = (
+                    f"the replacement reached Public ({type(exc).__name__}: {exc}) and "
+                    f"{getattr(placed, 'filled_quantity', None)} of it filled before it ended "
+                    f"{placed_status}. The original is cancelled. Nothing more is working in its "
+                    f"place, but the filled part changed the position. Read order {new_id} before "
+                    "acting."
+                )
+            elif placed is not None:
                 reason = (
                     f"the replacement reached Public but is {placed_status} "
                     f"({type(exc).__name__}: {exc}). The original is cancelled. No order is "
@@ -945,7 +1154,7 @@ class ExecutionGuard:
                 existing_order_id, reason, exc, replacement_order_id=new_id
             ) from exc
         new_id = getattr(resp, "order_id", None) or new_id
-        self._recent_live_ids[new_id] = time.monotonic()
+        self._remember_live_id(new_id, confirmed=True)
         try:
             placed = self._broker_get_order(new_id, kwargs)
         except NotFoundError:
@@ -1075,11 +1284,12 @@ class ExecutionGuard:
             return
         now = self.now()
         if sim is not None:
-            sim.status = "CANCELLED"
-            sim.replaced_by = translated.order_id
-            sim.closed_at = now
+            with self._book_lock:
+                sim.status = "CANCELLED"
+                sim.replaced_by = translated.order_id
+                sim.closed_at = now
         else:
-            self.simulated_orders[_book_key(existing_id, account_id)] = SimulatedOrder(
+            self._book_put(_book_key(existing_id, account_id), SimulatedOrder(
                 order_id=existing_id,
                 status="CANCELLED",
                 created_at=_utc_or_none(getattr(existing, "created_at", None)) or now,
@@ -1089,7 +1299,7 @@ class ExecutionGuard:
                 at_broker=True,
                 bracket_id=existing_bracket,
                 closed_at=now,
-            )
+            ))
         self._simulate(translated.order_id, translated, account_id=account_id)
 
     def _await_cancel(
@@ -1144,11 +1354,21 @@ class ExecutionGuard:
     # --- Shared checks ---
 
     def _validate(self, translated: TranslatedOrder, *, account_id: str | None) -> Any:
+        """Every rule, in order: the rules that need no preflight, then (unless
+        ``require_preflight`` is False) the preflight and the rules that read it."""
         self._check_pre_preflight_rules(translated)
         preflight_resp = None
         if self.config.require_preflight:
             preflight_resp = self.preflight_translated(translated, account_id=account_id)
             self._check_post_preflight_rules(preflight_resp, translated)
+        elif self.config.max_buying_power_requirement is not None:
+            # GuardConfig refuses this combination; a config changed after it was built
+            # must not skip the cap either.
+            self._reject(
+                f"max_buying_power_requirement={self.config.max_buying_power_requirement} is set "
+                "but require_preflight is False, so the cap cannot be checked. Nothing was sent.",
+                translated=translated,
+            )
         return preflight_resp
 
     def _place(self, translated: TranslatedOrder, *, account_id: str | None) -> Any:
@@ -1169,7 +1389,7 @@ class ExecutionGuard:
     ) -> None:
         if bracket_id is None and _is_bracket_entry(translated):
             bracket_id = order_id  # Public sets a bracket entry's bracket_id to its own id
-        self.simulated_orders[_book_key(order_id, account_id)] = SimulatedOrder(
+        self._book_put(_book_key(order_id, account_id), SimulatedOrder(
             order_id=order_id,
             status=_REPLACEABLE_STATUS,
             created_at=_utc_or_none(created_at) or self.now(),
@@ -1177,7 +1397,7 @@ class ExecutionGuard:
             account_id=account_id,
             at_broker=at_broker,
             bracket_id=bracket_id,
-        )
+        ))
 
     def _native_translated(
         self,
@@ -1195,6 +1415,9 @@ class ExecutionGuard:
         return translated
 
     def _check_pre_preflight_rules(self, translated: TranslatedOrder) -> None:
+        # Read the clock first, whether or not a cutoff is set: a clock that has started to
+        # return naive datetimes raises TypeError here, before anything is sent.
+        now_ny = self.now().astimezone(_NY_TZ)
         if translated.total_contracts > self.config.max_contracts_per_order:
             self._reject(
                 f"Order has {translated.total_contracts} option contracts, exceeding "
@@ -1212,7 +1435,6 @@ class ExecutionGuard:
                 )
 
         if self.config.zero_dte_cutoff_et is not None:
-            now_ny = self._clock().astimezone(_NY_TZ)
             if now_ny.time() >= self.config.zero_dte_cutoff_et and _opens_option_expiring(
                 translated, now_ny.date()
             ):
@@ -1247,11 +1469,18 @@ class ExecutionGuard:
         )
 
     def _check_post_preflight_rules(self, preflight_resp: Any, translated: TranslatedOrder) -> None:
-        """Apply max_buying_power_requirement to the preflight. When Public leaves out
-        buying_power_requirement, the larger of |estimated_cost| and |order_value| is used
-        instead, and with none of the three the order is refused: the cap never fails open."""
+        """Apply max_buying_power_requirement to the preflight.
+
+        When Public leaves out buying_power_requirement, the larger of |estimated_cost| and
+        |order_value| is used instead, but only for an order whose cost bounds its
+        requirement: one that pays (no negative amount, no negative multi-leg limit price),
+        is not a single-leg option sale, and has no SELL leg that opens a short position.
+        Any other order (a credit spread, a short option or a short sale) is refused, and so
+        is a preflight with none of the three amounts or with an amount that is not a
+        number. GuardConfig refuses the cap together with require_preflight=False, so
+        whenever the cap is set it is checked or the order is refused."""
         cap = self.config.max_buying_power_requirement
-        if cap is None or preflight_resp is None:
+        if cap is None:
             return
         values: dict[str, Decimal] = {}
         for name in ("buying_power_requirement", "estimated_cost", "order_value"):
@@ -1272,6 +1501,14 @@ class ExecutionGuard:
         if "buying_power_requirement" in values:
             name, amount = "buying_power_requirement", values["buying_power_requirement"]
         elif values:
+            unbounded = _cost_does_not_bound_requirement(translated, values)
+            if unbounded:
+                self._reject(
+                    f"Preflight returned no buying_power_requirement, and the order {unbounded}, "
+                    "so its estimated_cost and order_value do not bound what it requires; "
+                    f"max_buying_power_requirement={cap} cannot be checked. Nothing was sent.",
+                    translated=translated,
+                )
             name, amount = max(((n, abs(v)) for n, v in values.items()), key=lambda nv: nv[1])
             name = f"|{name}| (the preflight has no buying_power_requirement)"
         else:
@@ -1368,8 +1605,12 @@ class ExecutionGuard:
     ) -> None:
         if not self.config.audit_log_path:
             return
+        try:
+            ts = self.now()
+        except Exception:  # noqa: BLE001 - a broken clock must not lose the record of a write
+            ts = _wall_now()
         record: dict[str, object] = {
-            "ts": self._clock().isoformat(),
+            "ts": ts.isoformat(),
             "action": action,
             "order_id": order_id,
             "underlyings": list(underlyings),
@@ -1508,6 +1749,17 @@ def _definitely_refused(exc: BaseException) -> bool:
     return isinstance(status, int) and 400 <= status < 500 and status not in (408, 429)
 
 
+def _predates(order: Any, started: dt.datetime) -> bool:
+    """True when Public's ``order`` is older than a write started at ``started`` (this
+    machine's real UTC time): created before it, allowing for clock skew, or finished with
+    no creation time to tell. The rule _stale_replacement uses."""
+    status = _status_str(getattr(order, "status", ""))
+    created = _utc_or_none(getattr(order, "created_at", None))
+    if created is None:
+        return status in _TERMINAL_STATUSES
+    return created < started - _CLOCK_SKEW
+
+
 def _stale_replacement(order: Any, order_id: str, cancel_sent_at: dt.datetime) -> str | None:
     """Why the order Public shows under a cancel-then-place replacement's order_id is not a
     new order working in the original's place, or None when it is.
@@ -1519,6 +1771,14 @@ def _stale_replacement(order: Any, order_id: str, cancel_sent_at: dt.datetime) -
     """
     status = _status_str(getattr(order, "status", "")) or "UNKNOWN"
     created = _utc_or_none(getattr(order, "created_at", None))
+    if status in _DEAD_STATUSES and _filled(order) > 0:
+        return (
+            f"Public reports order {order_id} as {status} with "
+            f"{getattr(order, 'filled_quantity', None)} filled: either it treated order_id "
+            f"{order_id} as an existing order, or the replacement filled in part before it ended. "
+            "The original is cancelled. Nothing more is working in its place. Read order "
+            f"{order_id} and check the position before acting."
+        )
     if status in _DEAD_STATUSES:
         return (
             f"Public reports order {order_id} as {status}: either it treated order_id {order_id} "
@@ -1568,6 +1828,40 @@ def _opens_option_expiring(translated: TranslatedOrder, day: dt.date) -> bool:
         if expiration == day and _status_str(open_close) != "CLOSE":
             return True
     return False
+
+
+def _cost_does_not_bound_requirement(
+    translated: TranslatedOrder, values: dict[str, Decimal]
+) -> str | None:
+    """Why the preflight's |estimated_cost| and |order_value| may understate the order's
+    buying-power requirement, or None when they bound it.
+
+    They bound it only for an order that pays for what it buys. A credit (a negative amount
+    or multi-leg limit price) or a single-leg option sale collects a premium, which says
+    nothing about the margin it needs: selling one leg of a spread to close can leave the
+    other leg uncovered. A SELL leg that opens a short position (a short option or a short
+    sale) needs margin well beyond its premium. Selling shares to close needs none. An
+    option SELL leg that does not say open or close counts as opening.
+    """
+    negative = sorted(name for name, value in values.items() if value < 0)
+    if negative:
+        return f"is a credit ({', '.join(negative)} negative)"
+    req = translated.order_request
+    legs: list[tuple[Any, Any, Any]]
+    if isinstance(req, MultilegOrderRequest):
+        if Decimal(str(req.limit_price)) < 0:
+            return "is a multi-leg credit (negative limit price)"
+        legs = [(leg.instrument.type, leg.side, leg.open_close_indicator) for leg in req.legs]
+    else:
+        if _status_str(req.order_side) == "SELL" and _status_str(req.instrument.type).endswith(
+            "OPTION"
+        ):
+            return "sells an option (a credit)"
+        legs = [(req.instrument.type, req.order_side, req.open_close_indicator)]
+    for kind, side, open_close in legs:
+        if _status_str(side) == "SELL" and _open_close(kind, side, open_close) != "CLOSE":
+            return "has a SELL leg that opens a short position"
+    return None
 
 
 def _sim_view(sim: SimulatedOrder) -> Any:

@@ -24,9 +24,16 @@ class GuardConfig:
 
     The fields are type-checked when the config is built: ``live`` must be exactly True or
     False, because a string such as ``"false"`` would otherwise count as true and trade live.
+
+    ``require_preflight=False`` skips Public's preflight before every placement and
+    replacement, and with it every rule that reads the preflight: today that is
+    ``max_buying_power_requirement``, so the two cannot be combined (ValueError). The rules
+    that do not need a preflight (contract count, allowlist, 0DTE cutoff, rate limit) still
+    apply.
     """
 
     live: bool = False
+    # False skips the preflight and every rule based on it (see the class docstring).
     require_preflight: bool = True
     max_contracts_per_order: int = 20
     max_buying_power_requirement: Decimal | None = None
@@ -68,6 +75,12 @@ class GuardConfig:
                     f"GuardConfig.max_buying_power_requirement must be 0 or more, got {bpr}."
                 )
             object.__setattr__(self, "max_buying_power_requirement", bpr)
+            if not self.require_preflight:
+                raise ValueError(
+                    "GuardConfig.max_buying_power_requirement needs require_preflight=True: the "
+                    "cap is checked against Public's preflight, so without one it would never be "
+                    "enforced. Remove the cap or keep the preflight."
+                )
         timeout = self.replace_cancel_timeout_s
         if type(timeout) is bool or not isinstance(timeout, (int, float, Decimal)):
             raise TypeError(

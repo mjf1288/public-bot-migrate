@@ -93,10 +93,21 @@ class ReplaceIncompleteError(MigrationError):
 class PlacementUncertainError(MigrationError):
     """A live placement failed and the guard could not tell whether Public received it.
 
-    The guard looked for the order under ``order_id`` and re-sent it once under the same
-    order_id, and still could not confirm it. Read the order before acting. Re-sending a
-    request with this order_id is safe: Public treats a reused order_id as the same order,
-    so it cannot create a second order.
+    The guard looked for the order under ``order_id`` and could not confirm it. This
+    happens in two ways, told apart by ``resent``:
+
+    * The first attempt failed ambiguously (a timeout, a connection error, a 5xx, 408 or
+      429), Public showed no order under that id, and the guard re-sent the order once under
+      the same order_id; that failed too. ``resent`` is True and ``cause`` is the re-send's
+      error (the first error is named in the message).
+    * Public refused the order with a 4xx, but looking for it afterwards failed, so the
+      guard cannot rule out that an earlier attempt (before the SDK's retries) was accepted.
+      Nothing was re-sent. ``resent`` is False and ``cause`` (also ``__cause__``) is the
+      APIError Public answered with.
+
+    This is not an APIError, even in the second case. Read the order before acting.
+    Re-sending a request with this order_id is safe: Public treats a reused order_id as the
+    same order, so it cannot create a second order.
     """
 
     def __init__(
@@ -104,21 +115,32 @@ class PlacementUncertainError(MigrationError):
         order_id: str,
         cause: BaseException | str | None = None,
         detail: str | None = None,
+        resent: bool = False,
     ) -> None:
         self.order_id = order_id
         self.cause = cause
         self.detail = detail
+        # Whether the guard re-sent the order once under the same order_id before giving up.
+        self.resent = resent
         what = _describe(cause)
+        resend = (
+            "The guard re-sent it once under the same order_id, and that failed as well. "
+            if resent
+            else "The guard did not re-send it. "
+        )
         super().__init__(
             f"Placing order {order_id} failed{f' ({what})' if what else ''} and the guard could "
-            f"not confirm whether Public received it. {f'{detail} ' if detail else ''}Read "
-            f"order {order_id} before acting. Re-sending the same request with order_id "
+            f"not confirm whether Public received it. {f'{detail} ' if detail else ''}{resend}"
+            f"Read order {order_id} before acting. Re-sending the same request with order_id "
             f"{order_id} is safe: Public treats a reused order_id as the same order, so it "
             "cannot create a second order."
         )
 
     def __reduce__(self) -> tuple[Any, ...]:
-        return (type(self), (self.order_id, _portable_cause(self.cause), self.detail))
+        return (
+            type(self),
+            (self.order_id, _portable_cause(self.cause), self.detail, self.resent),
+        )
 
 
 class DryRunBlockedError(GuardRejectedError):
