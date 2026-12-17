@@ -13,11 +13,12 @@ How a process gets guarded (``verifier.py`` generates the files):
   SDK stops at startup (the run fails); one that can import neither runs, with those
   imports blocked.
 * **Launch checks.** An audit hook puts verify's settings back into any environment a
-  process is started with, and refuses to start a Python process it can see would run
-  unguarded: another Python with ``-I``/``-E``/``-S`` or an environment that drops the
-  startup hook, directly or through ``env``, ``nice``, ``nohup``, a shell command, a script's
-  ``#!`` line and the like. The launch raises :class:`VerifyLaunchBlocked` and the run
-  fails. Other programs are not checked.
+  process is started with (``PUBLIC_LIVE=1`` found there is a violation), and refuses to
+  start a Python process it can see would run unguarded: another Python with
+  ``-I``/``-E``/``-S`` or an environment that drops the startup hook, directly or through
+  ``env``, ``nice``, ``nohup``, a shell command, a script's ``#!`` line and the like. The
+  launch raises :class:`VerifyLaunchBlocked` and the run fails. Other programs are not
+  checked.
 
 The guards are never removed: they last until the process exits, so threads, atexit
 handlers and workers are covered. Every blocked write, every rule violation and every
@@ -682,17 +683,50 @@ _SHELLS = frozenset({"sh", "bash", "zsh", "dash", "ksh", "mksh", "ash", "fish"})
 _ASSIGNMENT = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$", re.DOTALL)
 # macOS: either makes a venv's Python start as another interpreter, skipping its .pth files.
 _LAUNCHER_VARS = ("__PYVENV_LAUNCHER__", "PYTHONEXECUTABLE")
-_WRAPPERS = frozenset({
-    "nohup", "setsid", "caffeinate", "time", "command", "builtin", "exec", "nice", "ionice",
-    "chrt", "taskset", "stdbuf", "timeout", "flock", "xargs", "arch",
-})
-_WRAPPER_VALUE_OPTS = frozenset({
-    "-n", "-s", "-k", "-c", "-p", "-I", "-L", "-P", "-d", "-E", "-w", "-t", "-a", "-i", "-o",
-    "-e", "--signal", "--kill-after",
-})
-_WRAPPER_POSITIONAL = frozenset({"timeout", "chrt", "taskset", "flock"})
-_ENV_CLEARING = frozenset({"sudo", "doas", "su", "runuser"})
+# Programs that run the rest of their command line: for each, the options whose value is the
+# next word, and how many operands (a duration, priority, mask or lock file) come before the
+# program it runs. A word the tables do not account for is caught by _program_words.
+_WRAPPERS: dict[str, tuple[frozenset[str], int]] = {
+    "nohup": (frozenset(), 0),
+    "setsid": (frozenset(), 0),
+    "caffeinate": (frozenset({"-t", "-w"}), 0),
+    "time": (frozenset({"-o", "-f", "--output", "--format"}), 0),  # GNU and BSD time
+    "command": (frozenset(), 0),
+    "builtin": (frozenset(), 0),
+    "exec": (frozenset({"-a"}), 0),
+    "nice": (frozenset({"-n", "--adjustment"}), 0),
+    "ionice": (frozenset({"-c", "-n", "-p", "-P", "-u", "--class", "--classdata", "--pid",
+                          "--pgid", "--uid"}), 0),
+    "chrt": (frozenset({"-T", "-P", "-D", "--sched-runtime", "--sched-period",
+                        "--sched-deadline"}), 1),
+    "taskset": (frozenset(), 1),
+    "stdbuf": (frozenset({"-i", "-o", "-e", "--input", "--output", "--error"}), 0),
+    "timeout": (frozenset({"-s", "-k", "--signal", "--kill-after"}), 1),
+    "flock": (frozenset({"-w", "-E", "--timeout", "--conflict-exit-code"}), 1),
+    "xargs": (frozenset({"-a", "-d", "-E", "-I", "-J", "-L", "-n", "-P", "-R", "-S", "-s",
+                         "--arg-file", "--delimiter", "--max-lines", "--max-args", "--max-procs",
+                         "--max-chars", "--process-slot-var"}), 0),
+    "arch": (frozenset({"-arch", "-d", "-e"}), 0),  # macOS
+}
+# Programs that run a command as another user, with a cleared environment unless told to
+# keep it: the options whose value is the next word, and the options that keep it.
+_SU_KEEP = frozenset({"-m", "-p", "--preserve-environment"})
+_ENV_CLEARING: dict[str, tuple[frozenset[str], frozenset[str]]] = {
+    "sudo": (frozenset({"-u", "-g", "-C", "-D", "-h", "-p", "-r", "-t", "-T", "-U", "--user",
+                        "--group", "--close-from", "--chdir", "--host", "--prompt", "--role",
+                        "--type", "--command-timeout", "--other-user"}),
+             frozenset({"-E", "--preserve-env"})),
+    "doas": (frozenset({"-u", "-C"}), frozenset()),
+    "su": (frozenset({"-c", "-s", "-g", "-G", "-w", "--command", "--shell", "--group",
+                      "--supp-group", "--whitelist-environment"}), _SU_KEEP),
+    "runuser": (frozenset({"-u", "-c", "-s", "-g", "-G", "-w", "--user", "--command", "--shell",
+                           "--group", "--supp-group", "--whitelist-environment"}), _SU_KEEP),
+}
 _RUNNERS = frozenset({"uv", "poetry", "pipenv", "pdm", "hatch", "conda", "mamba", "rye", "pixi"})
+PUBLIC_LIVE_LAUNCH_VIOLATION = (
+    "the script set PUBLIC_LIVE=1 before starting a process (verify started that process with "
+    "PUBLIC_LIVE=0, so it ran dry-run); leave PUBLIC_LIVE to the person who runs the bot"
+)
 
 
 def _launch_refused(what: str) -> VerifyLaunchBlocked:
@@ -725,14 +759,24 @@ def _env_items(env: Any) -> dict[str, str]:
         return {}
 
 
+def _check_public_live(env: Any) -> None:
+    """Record a violation if ``env`` turns live trading on the way GuardConfig.from_env reads
+    it. verify starts the run with PUBLIC_LIVE=0, so only the script can have set it."""
+    value = _env_get(env, "PUBLIC_LIVE")
+    if value is not None and value.strip() == "1":
+        _violation(PUBLIC_LIVE_LAUNCH_VIOLATION)
+
+
 def _repair_env(env: MutableMapping[Any, Any], *, putenv: bool = False) -> None:
     """Put verify's settings back into an environment the script built or edited: the
     startup hook first on PYTHONPATH, the run's Python first on PATH, PUBLIC_LIVE=0, in mock
     mode a key that is not the user's, and no variable that makes a venv's Python skip its
-    startup. ``putenv`` also writes them to this process's C environment (``os.environ``)."""
+    startup. ``putenv`` also writes them to this process's C environment (``os.environ``).
+    PUBLIC_LIVE=1 found here is recorded as a violation before it is reset."""
     st = _state
     if st is None:
         return
+    _check_public_live(env)
     as_bytes = any(isinstance(k, bytes) for k in list(env))
 
     def put(name: str, value: str | None) -> None:
@@ -836,13 +880,67 @@ def _shebang(path: str) -> list[str] | None:
     return head[2:].split(b"\n", 1)[0].decode("utf-8", "replace").split() or None
 
 
-def _skip_options(argv: list[str], start: int) -> int:
+def _skip_options(argv: list[str], start: int, takes_value: frozenset[str]) -> int:
+    """The index of the first word after the options that begin at ``start``. An option in
+    ``takes_value`` consumes the next word as its value."""
     i = start
     while i < len(argv) and argv[i].startswith("-") and argv[i] != "-":
         if argv[i] == "--":
             return i + 1
-        i += 2 if argv[i] in _WRAPPER_VALUE_OPTS else 1
+        i += 2 if argv[i] in takes_value else 1
     return i
+
+
+def _runs_programs(word: str, env: Mapping[str, str], cwd: object) -> bool:
+    """Whether ``word`` names a Python, ``env``, a shell or another program that runs one."""
+    name = os.path.basename(word)
+    if name == "env" or name in _SHELLS or name in _WRAPPERS or name in _ENV_CLEARING:
+        return True
+    return name in _RUNNERS or _is_python(_resolve(word, env, cwd), name)
+
+
+def _program_words(args: list[str], start: int, scan_from: int, env: Mapping[str, str],
+                   cwd: object) -> list[str]:
+    """The program a wrapper runs, with its arguments: ``args[start:]`` when its first word is
+    a program verify knows or can find. Otherwise the wrapper's options were not read the way
+    the wrapper reads them, so fail closed: the command from the first word of
+    ``args[scan_from:]`` that is a Python, ``env``, a shell or a wrapper (or ``args[start:]``
+    if there is none)."""
+    rest = args[start:]
+    if rest:
+        path = _resolve(rest[0], env, cwd)
+        if _runs_programs(rest[0], env, cwd) or (
+            path and os.path.isfile(path) and os.access(path, os.X_OK)
+        ):
+            return rest
+    for i in range(scan_from, len(args)):
+        if _runs_programs(args[i], env, cwd):
+            return args[i:]
+    return rest
+
+
+def _wrapper_env(name: str, options: list[str], env: Mapping[str, str]) -> Mapping[str, str] | None:
+    """The environment a wrapper's options give the program it runs, or None if unchanged."""
+    if name == "exec":  # bash: exec -c runs the program with an empty environment
+        cleared = any(o.startswith("-") and not o.startswith("--") and "c" in o for o in options)
+        return {} if cleared else None
+    if name != "arch":
+        return None
+    new_env = dict(env)  # macOS arch: -c clears it, -d NAME unsets, -e NAME=VALUE sets
+    i = 0
+    while i < len(options):
+        if options[i] == "-c":
+            new_env = {}
+        elif options[i] == "-d" and i + 1 < len(options):
+            new_env.pop(options[i + 1], None)
+            i += 1
+        elif options[i] == "-e" and i + 1 < len(options):
+            match = _ASSIGNMENT.match(options[i + 1])
+            if match:
+                new_env[match.group(1)] = match.group(2)
+            i += 1
+        i += 1
+    return new_env
 
 
 def _check_command(argv: list[Any], executable: Any, env: Mapping[str, str], cwd: object = None,
@@ -895,18 +993,33 @@ def _check_command(argv: list[Any], executable: Any, env: Mapping[str, str], cwd
         follow(args[i:], new_env)
         return
     if name in _WRAPPERS:
-        start = _skip_options(args, 1)
-        if name in _WRAPPER_POSITIONAL and start < len(args):
-            start += 1  # the duration, priority, mask or lock file
-        follow(args[start:], {} if name == "exec" and "-c" in args[1:start] else None)
+        takes_value, operands = _WRAPPERS[name]
+        start = _skip_options(args, 1, takes_value)
+        wrapped_env = _wrapper_env(name, args[1:start], env)
+        start = min(start + operands, len(args))  # the duration, priority, mask or lock file
+        if name == "flock" and args[start:start + 1] in (["-c"], ["--command"]):
+            if start + 1 < len(args):  # flock FILE -c COMMAND runs COMMAND with sh -c
+                _check_shell_command(args[start + 1], env, cwd, depth=depth + 1)
+            return
+        follow(_program_words(args, start, 1, env, cwd), wrapped_env)
         return
     if name in _ENV_CLEARING:
-        keeps = any(a in ("-E", "--preserve-env") or a.startswith("--preserve-env=") for a in args)
-        follow(args[_skip_options(args, 1):], None if keeps else {})
+        takes_value, keep_opts = _ENV_CLEARING[name]
+        start = _skip_options(args, 1, takes_value)
+        options = args[1:start]
+        keeps = any(o in keep_opts or o.startswith("--preserve-env=") for o in options)
+        run_env: Mapping[str, str] = env if keeps else {}
+        if name in ("su", "runuser"):  # su -c COMMAND runs COMMAND with the user's shell
+            for i, option in enumerate(options[:-1]):
+                if option in ("-c", "--command"):
+                    _check_shell_command(options[i + 1], run_env, cwd, depth=depth + 1)
+        follow(_program_words(args, start, 1, env, cwd), run_env)
         return
     if name in _RUNNERS:
         if "run" in args[1:]:
-            follow(args[_skip_options(args, args.index("run") + 1):], other_venv=True)
+            first = args.index("run") + 1
+            start = _skip_options(args, first, frozenset())
+            follow(_program_words(args, start, first, env, cwd), other_venv=True)
         return
     if name in _SHELLS:
         command = _shell_c_argument(args)
@@ -1050,6 +1163,8 @@ def _check_launch(event: str, args: tuple[Any, ...]) -> None:
             env = os.environ
         elif isinstance(env, MutableMapping):
             _repair_env(env)  # subprocess reads the mapping after this event
+        else:
+            _check_public_live(env)
         argv_list = [argv] if isinstance(argv, (str, bytes, os.PathLike)) else list(argv)
         _check_command(argv_list, executable, _env_items(env), cwd)
         return
@@ -1064,6 +1179,7 @@ def _check_launch(event: str, args: tuple[Any, ...]) -> None:
                 key, sep, value = _decode(entry).partition("=")
                 if sep and key not in env:
                     env[key] = value
+            _check_public_live(env)
         exe = executables[0] if executables else None
         _check_command(list(argv), exe, env)
         return
@@ -1073,8 +1189,12 @@ def _check_launch(event: str, args: tuple[Any, ...]) -> None:
     if env is None:
         _repair_env(os.environ, putenv=True)
         env = os.environ
+    else:
+        _check_public_live(env)
     argv_list = [argv] if isinstance(argv, (str, bytes, os.PathLike)) else list(argv)
     _check_command(argv_list, path, _env_items(env))
+    if event == "os.exec":  # this process becomes another program: tell the verdict why
+        record({"t": "exec", "what": " ".join(_decode(a) for a in argv_list[:4])})
 
 
 def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
@@ -1162,12 +1282,35 @@ def _import(path: str) -> Any:
     return getattr(module, attr)
 
 
-def install(config: Mapping[str, Any]) -> _State:
+# Top-level modules the guards patch or rely on while the script runs. A module of the
+# script's own folder with one of these names cannot be loaded in their place (see
+# _verify_child), so verify cannot run that script.
+GUARD_MODULES = frozenset({
+    "public_bot_migrate", "public_api_sdk", "schwab",  # the clients
+    "requests", "urllib3", "httpx", "http", "urllib", "socket", "ssl",  # the HTTP layers
+    "os", "posix", "subprocess", "_posixsubprocess", "multiprocessing",  # the launch checks
+    "threading", "runpy", "pkgutil",  # running the script, joining its threads at exit
+})
+
+# The modules this process had loaded when its startup hook began, before install() and the
+# guards imported anything (an importlib.reload of this module keeps it).
+_startup_modules: frozenset[str] | None = globals().get("_startup_modules")
+
+
+def loaded_at_startup() -> frozenset[str] | None:
+    """What was loaded before verify's startup hook ran, or None if that is not known."""
+    return _startup_modules
+
+
+def install(config: Mapping[str, Any], startup_modules: frozenset[str] | None = None) -> _State:
     """Install the guards in this process (idempotent). ``config`` is the run's settings,
-    embedded in the startup files verify generates."""
-    global _state
+    embedded in the startup files verify generates; ``startup_modules`` the names in
+    ``sys.modules`` when the startup hook of the run's own interpreter began."""
+    global _state, _startup_modules
     if _state is not None:
         return _state
+    if startup_modules is not None:
+        _startup_modules = frozenset(startup_modules)
     mode = str(config["mode"])
     state = _State(
         mode=mode,

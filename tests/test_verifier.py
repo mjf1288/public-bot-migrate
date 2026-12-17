@@ -1405,3 +1405,286 @@ def test_tracker_never_waits_for_or_stops_a_process_that_reused_a_recorded_pid(
             if proc.poll() is None:
                 proc.kill()
                 proc.wait()
+
+
+# --- review 5: containment ---
+
+
+@pytest.mark.parametrize("child_end", ["pass", "sys.exit(0)"])
+def test_a_forked_process_that_ends_last_cannot_hide_the_scripts_crash(
+    tmp_path: Path, child_end: str
+) -> None:
+    res = _verify(
+        tmp_path,
+        f"""
+        import os, sys, time
+        if os.fork() == 0:
+            time.sleep(1)  # a monitor that runs to the end of the script after the crash
+            {child_end}
+        else:
+            raise RuntimeError("strategy crashed")
+        """,
+    )
+    assert not res.passed and "strategy crashed" in (res.error or ""), res.error
+
+
+def test_a_forked_process_that_runs_to_the_end_of_the_script_exits_as_under_python(
+    tmp_path: Path,
+) -> None:
+    res = _verify(
+        tmp_path,
+        """
+        import os, sys
+
+        def crash():
+            raise ValueError("only the forked process fails")
+
+        ends = {"returns": (lambda: None), "exits 3": (lambda: sys.exit(3)), "raises": crash}
+        codes, end = {}, None
+        for name, how in ends.items():
+            pid = os.fork()
+            if pid == 0:
+                end = how
+                break
+            codes[name] = os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
+        if end is not None:
+            end()  # the forked process then reaches the end of the script
+        else:
+            assert codes == {"returns": 0, "exits 3": 3, "raises": 1}, codes
+        """,
+    )
+    assert res.passed, res.error
+
+
+def test_the_script_sees_sys_path_as_under_python_script(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "helpers.py").write_text("X = 1\n", encoding="utf-8")  # in the current directory
+    real = tmp_path / "real"
+    real.mkdir()
+    _bot(real, "Y = 2\n", "sibling.py")
+    _bot(
+        real,
+        """
+        import os, sys
+        assert sys.path[0] == os.path.dirname(os.path.realpath(__file__)), sys.path[:3]
+        assert os.getcwd() not in sys.path, sys.path[:3]
+        import sibling
+        try:
+            import helpers
+        except ModuleNotFoundError:
+            pass
+        else:
+            raise AssertionError("imported a module from the current directory")
+        """,
+    )
+    (tmp_path / "bots").symlink_to(real)  # `python bots/bot.py` puts the real folder first
+    monkeypatch.chdir(tmp_path)
+    res = verify_script(Path("bots") / "bot.py", timeout=60)
+    assert res.passed, res.error
+
+
+def test_a_module_of_the_scripts_folder_wins_over_one_verify_loaded_first(tmp_path: Path) -> None:
+    # The SDK imports the standard `secrets` module, and verify loads the SDK at startup.
+    _bot(tmp_path, "ACCOUNT_ID = '5OPEN123'\n", "secrets.py")
+    res = _verify(
+        tmp_path,
+        """
+        from public_bot_migrate import easy_client
+        import secrets
+        assert secrets.ACCOUNT_ID == "5OPEN123", secrets.__file__
+        """,
+    )
+    assert res.passed, res.error
+
+
+@pytest.mark.parametrize("module", ["requests.py", "http/__init__.py"])
+def test_a_module_of_the_scripts_folder_named_like_one_the_guards_rely_on_fails(
+    tmp_path: Path, module: str
+) -> None:
+    (tmp_path / module).parent.mkdir(exist_ok=True)
+    (tmp_path / module).write_text("raise SystemExit('the bot replaced it')\n", encoding="utf-8")
+    marker = tmp_path / "ran"
+    res = _verify(tmp_path, f"open({str(marker)!r}, 'w').write('ran')\n")
+    assert not res.passed and module in (res.error or "") and "Rename it" in (res.error or ""), (
+        res.error
+    )
+    assert not marker.exists(), "the script ran"
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        """
+        import os, subprocess
+        from public_bot_migrate import GuardConfig
+        os.environ["PUBLIC_LIVE"] = "1"
+        subprocess.run(["true"], check=True)  # any launch, before the guard reads it
+        assert GuardConfig.from_env().live is False
+        """,
+        """
+        import os, subprocess, sys
+        work = "from public_bot_migrate import GuardConfig; assert not GuardConfig.from_env().live"
+        subprocess.run([sys.executable, "-c", work], env={**os.environ, "PUBLIC_LIVE": "1"},
+                       check=True)
+        """,
+        """
+        import multiprocessing, os
+
+        def work(_):
+            from public_bot_migrate import GuardConfig
+            return GuardConfig.from_env().live
+
+        if __name__ == "__main__":
+            os.environ["PUBLIC_LIVE"] = "1"
+            with multiprocessing.get_context("spawn").Pool(1) as pool:
+                assert pool.map(work, [0]) == [False]
+        """,
+    ],
+    ids=["launch-then-from-env", "worker-env", "spawn-pool"],
+)
+def test_public_live_set_by_the_script_fails_even_when_a_launch_resets_it(
+    tmp_path: Path, body: str
+) -> None:
+    res = _verify(tmp_path, body)
+    assert not res.passed and "set PUBLIC_LIVE=1" in (res.error or ""), res.error
+
+
+@pytest.mark.parametrize(
+    "launch",
+    [
+        "['caffeinate', '-i', 'env', '-i', 'PATH=/usr/bin:/bin', " + BASE_PY + ", '-c', RAN]",
+        "['/usr/bin/time', '-p', 'env', '-i', 'PATH=/usr/bin:/bin', " + BASE_PY + ", '-c', RAN]",
+        "['caffeinate', '-i', " + BASE_PY + ", '-I', '-c', RAN]",
+        "['/usr/bin/time', '-p', " + BASE_PY + ", '-I', '-c', RAN]",
+        "['nice', '-n', '5', " + BASE_PY + ", '-I', '-c', RAN]",
+        # An option cluster the tables do not know (-i and -t, with -t's value next).
+        "['caffeinate', '-it', '3600', 'env', '-i', 'PATH=/usr/bin:/bin', " + BASE_PY
+        + ", '-c', RAN]",
+    ],
+)
+def test_wrappers_are_read_with_their_own_options(tmp_path: Path, launch: str) -> None:
+    marker = tmp_path / "ran"
+    res = _verify(
+        tmp_path,
+        f"""
+        import os, subprocess, sys
+        RAN = "open({str(marker)!r}, 'w').write('unguarded')"
+        subprocess.run({launch})
+        """,
+    )
+    assert not res.passed and "refused to start a process" in (res.error or ""), res.error
+    assert not marker.exists(), "the unguarded process ran"
+
+
+def test_wrapped_launches_of_the_runs_python_still_pass(tmp_path: Path) -> None:
+    res = _verify(
+        tmp_path,
+        """
+        import subprocess, sys
+        subprocess.run(["nice", "-n", "5", "nohup", sys.executable, "-I", "-c", "pass"],
+                       check=True, capture_output=True)
+        subprocess.run(["xargs", "-I", "{}", sys.executable, "-c", "{}"], input=b"pass",
+                       check=True)
+        subprocess.run(["env", "nice", "-5", "sh", "-c", "exec " + sys.executable + " -c pass"],
+                       check=True)
+        """,
+    )
+    assert res.passed, res.error
+
+
+def test_killing_verify_stops_the_bot_and_retires_the_run(tmp_path: Path) -> None:
+    import json
+    import os
+    import signal
+    import time
+
+    info = tmp_path / "running.json"
+    bot = _bot(
+        tmp_path,
+        f"""
+        import json, os, subprocess, sys, time
+        worker = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"],
+                                  start_new_session=True)
+        sleeper = subprocess.Popen(["sleep", "120"])
+        boot = os.environ["PYTHONPATH"].split(os.pathsep)[0]
+        tmp = {str(info)!r} + ".tmp"
+        with open(tmp, "w") as fh:
+            json.dump([[os.getpid(), worker.pid, sleeper.pid], sys.executable, boot], fh)
+        os.replace(tmp, {str(info)!r})
+        time.sleep(120)
+        """,
+    )
+    run_cli = "import sys; from public_bot_migrate.cli.main import main; sys.exit(main(sys.argv[1:]))"
+    cli = subprocess.Popen(
+        [sys.executable, "-c", run_cli, "verify", str(bot), "--timeout", "60"],
+        start_new_session=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+    def alive(pid: int) -> bool:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        return True
+
+    pids: list[int] = []
+    try:
+        deadline = time.monotonic() + 30
+        while not info.exists() and time.monotonic() < deadline:
+            time.sleep(0.1)
+        pids, executable, boot = json.loads(info.read_text())
+        os.kill(cli.pid, signal.SIGKILL)  # verify itself, and nothing else
+        cli.wait()
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline and (
+            any(alive(p) for p in pids) or Path(executable).exists()
+        ):
+            time.sleep(0.1)
+        assert not [p for p in pids if alive(p)], "the bot's processes outlived verify"
+        assert not Path(executable).exists(), "the run's environment was left behind"
+        assert "this run has ended" in (Path(boot) / "sitecustomize.py").read_text()
+    finally:
+        if cli.poll() is None:
+            cli.kill()
+            cli.wait()
+        for pid in pids:
+            if alive(pid):
+                os.kill(pid, signal.SIGKILL)
+
+
+def test_a_script_that_replaces_its_process_with_exec_is_told_why_it_fails(tmp_path: Path) -> None:
+    res = _verify(
+        tmp_path,
+        """
+        import os, sys
+        if not os.environ.get("BOT_REEXEC"):
+            os.environ["BOT_REEXEC"] = "1"
+            os.execv(sys.executable, [sys.executable] + sys.argv)
+        print("after the re-exec")
+        """,
+    )
+    assert not res.passed and "replaced its process with os.exec" in (res.error or ""), res.error
+
+
+def test_scan_and_run_work_without_fcntl_and_verify_says_what_it_needs(tmp_path: Path) -> None:
+    bot = _bot(tmp_path, "print('ran')\n")
+    code = f"""
+import sys
+sys.modules["fcntl"] = None  # as on Windows
+from public_bot_migrate.cli.main import main
+from public_bot_migrate.exceptions import MigrationError
+main(["scan", {str(bot)!r}])
+assert main(["run", {str(bot)!r}]) == 0
+try:
+    main(["verify", {str(bot)!r}])
+except MigrationError as exc:
+    assert "verify needs macOS or Linux" in str(exc), exc
+else:
+    raise AssertionError("verify ran without fcntl")
+print("ok")
+"""
+    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=120)
+    assert out.returncode == 0 and out.stdout.splitlines()[-1:] == ["ok"], out.stdout + out.stderr
