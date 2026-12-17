@@ -9,21 +9,78 @@ from decimal import Decimal
 from types import SimpleNamespace
 from typing import Any
 
-from public_api_sdk import OrderStatus
+from public_api_sdk import (
+    GreeksResponse,
+    GreekValues,
+    Instrument,
+    InstrumentType,
+    OpenCloseIndicator,
+    OptionGreeksResponse,
+    OrderInstrument,
+    OrderStatus,
+    PublicApiClientConfiguration,
+    TradingPermission,
+)
+from public_api_sdk.exceptions import NotFoundError
+from public_api_sdk.exceptions import ValidationError as ApiValidationError
 
+from public_bot_migrate.exceptions import MigrationError
 from public_bot_migrate.translate.symbols import parse_option_symbol
+
+_RESPONSE_SESSIONS = {
+    "CORE": "REGULAR",
+    "EXTENDED": "REST_OF_DAY",
+    "TWENTY_FOUR_HOURS": "TWENTY_FOUR_HOURS",
+}
+PROD_BASE_URL = "https://api.public.com"
+# Public cancels nothing in these states: a cancel leaves the order as it is.
+_TERMINAL = {OrderStatus.FILLED, OrderStatus.CANCELLED, OrderStatus.REJECTED, OrderStatus.EXPIRED}
+# The only states Public's cancel-and-replace (PUT /order) accepts.
+_REPLACEABLE = {OrderStatus.NEW, OrderStatus.PARTIALLY_FILLED}
+
+
+def _enum_value(value: Any) -> str:
+    return str(getattr(value, "value", value) or "").upper()
 
 
 @dataclass
 class MockPublicSdkClient:
-    """Deterministic mock of PublicApiClient with realistic SPY, XSP, and SPXW chains."""
+    """Deterministic mock of PublicApiClient with realistic SPY, XSP, and SPXW chains.
+
+    It follows Public where a bot or the guard could tell the difference: equity orders
+    report open/close (OPEN for a buy, CLOSE for a sell), a cancel of a finished order
+    changes nothing, an unknown id raises NotFoundError, and cancel-and-replace applies
+    the new expiration and stop price and refuses an order that is no longer working.
+    It has read methods only beyond place, cancel and replace.
+    """
 
     account_id: str = "ACC123456"
     today: dt.date = field(default_factory=lambda: dt.date(2026, 12, 17))
     placed_orders: list[Any] = field(default_factory=list)
     preflight_calls: list[Any] = field(default_factory=list)
     cancelled_order_ids: list[str] = field(default_factory=list)
+    replace_requests: list[Any] = field(default_factory=list)
     _orders_by_id: dict[str, Any] = field(default_factory=dict)
+    # Like PublicApiClient.config: default_account_number is the mock's account_id.
+    config: Any = field(default=None, repr=False, compare=False)
+    _api_endpoint: str = field(default=PROD_BASE_URL, repr=False)
+
+    def __post_init__(self) -> None:
+        if self.config is None:
+            self.config = PublicApiClientConfiguration(
+                default_account_number=self.account_id, base_url=self._api_endpoint
+            )
+
+    @property
+    def api_endpoint(self) -> str:
+        """The base URL, like PublicApiClient.api_endpoint. Setting it changes nothing else."""
+        return self._api_endpoint
+
+    @api_endpoint.setter
+    def api_endpoint(self, value: str) -> None:
+        if not isinstance(value, str):
+            raise TypeError("api_endpoint must be a string URL")
+        self._api_endpoint = value.rstrip("/")
 
     def close(self) -> None:
         return None
@@ -230,8 +287,21 @@ class MockPublicSdkClient:
     def place_order(self, request: Any, account_id: str | None = None) -> Any:
         self.placed_orders.append(request)
         oid = request.order_id or str(uuid.uuid4())
+        if oid in self._orders_by_id:
+            return SimpleNamespace(order_id=oid)  # Public: a reused order_id is idempotent
+        session = getattr(getattr(request, "equity_market_session", None), "value", None)
+        order_class = getattr(getattr(request, "order_class", None), "value", None)
+        is_bracket = order_class == "BRACKET" or bool(
+            getattr(request, "take_profit", None) or getattr(request, "stop_loss", None)
+        )
+        open_close = request.open_close_indicator
+        if open_close is None and _enum_value(request.instrument.type) == "EQUITY":
+            # Public reports a plain equity buy as OPEN and a plain sell as CLOSE.
+            is_buy = _enum_value(request.order_side) == "BUY"
+            open_close = OpenCloseIndicator.OPEN if is_buy else OpenCloseIndicator.CLOSE
         order = SimpleNamespace(
             order_id=oid,
+            bracket_id=oid if is_bracket else None,  # Public: an entry's bracket_id is its own id
             instrument=request.instrument,
             type=request.order_type,
             side=request.order_side,
@@ -239,9 +309,14 @@ class MockPublicSdkClient:
             quantity=request.quantity,
             filled_quantity=Decimal("0"),
             limit_price=request.limit_price,
+            stop_price=request.stop_price,
+            expiration=request.expiration,
             average_price=None,
-            open_close_indicator=request.open_close_indicator,
+            open_close_indicator=open_close,
+            # Responses use OrderMarketSession: CORE reads back REGULAR, EXTENDED REST_OF_DAY.
+            equity_market_session=_RESPONSE_SESSIONS.get(str(session), "REGULAR"),
             legs=None,
+            created_at=dt.datetime.now(dt.timezone.utc),
         )
         self._orders_by_id[oid] = order
         return SimpleNamespace(order_id=oid)
@@ -249,8 +324,15 @@ class MockPublicSdkClient:
     def place_multileg_order(self, request: Any, account_id: str | None = None) -> Any:
         self.placed_orders.append(request)
         oid = request.order_id or str(uuid.uuid4())
+        if oid in self._orders_by_id:
+            return SimpleNamespace(order_id=oid)  # Public: a reused order_id is idempotent
         order = SimpleNamespace(
             order_id=oid,
+            bracket_id=None,
+            created_at=dt.datetime.now(dt.timezone.utc),
+            expiration=request.expiration,
+            stop_price=None,
+            equity_market_session=None,
             instrument=SimpleNamespace(symbol=request.legs[0].instrument.symbol, type="MULTI_LEG_INSTRUMENT"),
             type=request.type,
             side="MULTI",
@@ -267,16 +349,127 @@ class MockPublicSdkClient:
 
     def get_order(self, order_id: str, account_id: str | None = None) -> Any:
         if order_id not in self._orders_by_id:
-            raise KeyError(f"Order {order_id} not found")
+            raise NotFoundError(f"Order {order_id} not found", status_code=404)
         return self._orders_by_id[order_id]
 
-    def search_orders(self, request: Any = None, account_id: str | None = None) -> Any:
-        return SimpleNamespace(orders=list(self._orders_by_id.values()))
+    def search_orders(self, request: Any = None, account_id: str | None = None) -> list[Any]:
+        """Like publicdotcom-py: a plain list, filtered by status and creation window."""
+        wanted = getattr(getattr(request, "status", None), "value", None)
+        after = getattr(request, "created_after", None)
+        before = getattr(request, "created_before", None)
+        orders = list(self._orders_by_id.values())
+        if wanted:
+            orders = [o for o in orders if getattr(o.status, "value", o.status) == wanted]
+        if after is not None:
+            orders = [o for o in orders if getattr(o, "created_at", after) >= after]
+        if before is not None:
+            orders = [o for o in orders if getattr(o, "created_at", before) <= before]
+        return orders
 
     def cancel_order(self, order_id: str, account_id: str | None = None) -> None:
-        self.cancelled_order_ids.append(order_id)
-        if order_id in self._orders_by_id:
-            self._orders_by_id[order_id].status = OrderStatus.CANCELLED
+        """Like Public: an unknown id raises NotFoundError; a finished order stays as it is."""
+        self.cancelled_order_ids.append(order_id)  # counted: the request reaches Public
+        order = self._orders_by_id.get(order_id)
+        if order is None:
+            raise NotFoundError(f"Order {order_id} not found", status_code=404)
+        if order.status not in _TERMINAL:
+            order.status = OrderStatus.CANCELLED
+
+    def cancel_and_replace_order(self, request: Any, account_id: str | None = None) -> Any:
+        """Mirror Public's atomic replace: same order id, new type, quantity, prices and
+        expiration. Only a NEW or PARTIALLY_FILLED order can be replaced."""
+        self.replace_requests.append(request)  # counted: the request reaches Public
+        order = self._orders_by_id.get(request.order_id)
+        if order is None:
+            raise NotFoundError(f"Order {request.order_id} not found", status_code=404)
+        if order.status not in _REPLACEABLE:
+            status = _enum_value(order.status)
+            raise ApiValidationError(
+                f"Order {request.order_id} is {status} and cannot be replaced",
+                400,
+                {"message": f"Order is {status} and cannot be replaced"},
+            )
+        order.type = request.order_type
+        if request.quantity is not None:
+            order.quantity = request.quantity
+        order.limit_price = request.limit_price
+        order.stop_price = getattr(request, "stop_price", None)
+        if getattr(request, "expiration", None) is not None:
+            order.expiration = request.expiration
+        return SimpleNamespace(order_id=request.order_id)
+
+    @property
+    def broker_write_count(self) -> int:
+        """Every call that would change state at Public: place, cancel, replace.
+
+        A call counts even when Public refuses it (unknown id, finished order): it was sent.
+        """
+        return len(self.placed_orders) + len(self.cancelled_order_ids) + len(self.replace_requests)
+
+    # --- Reads a bot may use to pick contracts or check its setup ---
+
+    def get_option_greeks(self, osi_symbols: list[str], account_id: str | None = None) -> Any:
+        """Greeks for each OSI symbol, taken from the mock chain (deterministic).
+
+        A symbol the mock chain does not list comes back with ``greeks`` None, as Public
+        reports contracts that have no greek data.
+        """
+        out: list[OptionGreeksResponse] = []
+        for symbol in osi_symbols:
+            try:
+                parsed = parse_option_symbol(symbol)
+                osi = parsed.to_public_osi(remap_pm_settled=False)
+            except MigrationError:
+                out.append(OptionGreeksResponse(symbol=str(symbol), greeks=None))
+                continue
+            chain = self.get_option_chain(
+                SimpleNamespace(
+                    instrument=SimpleNamespace(symbol=parsed.base_underlying),
+                    expiration_date=parsed.expiration.isoformat(),
+                )
+            )
+            contracts = chain.calls if parsed.right == "C" else chain.puts
+            match = next((c for c in contracts if c.instrument.symbol == osi), None)
+            greeks = None
+            if match is not None:
+                g = match.option_details.greeks
+                greeks = GreekValues(
+                    delta=g.delta,
+                    gamma=g.gamma,
+                    theta=g.theta,
+                    vega=g.vega,
+                    rho=g.rho,
+                    implied_volatility=g.implied_volatility,
+                )
+            out.append(OptionGreeksResponse(symbol=osi, greeks=greeks))
+        return GreeksResponse(greeks=out)
+
+    def get_option_greek(self, osi_symbol: str, account_id: str | None = None) -> Any:
+        """Greeks for one OSI symbol, like PublicApiClient.get_option_greek."""
+        response = self.get_option_greeks([osi_symbol], account_id=account_id)
+        if not response.greeks:
+            raise ValueError(f"No greeks found for symbol: {osi_symbol}")
+        return response.greeks[0]
+
+    def get_instrument(self, symbol: str, instrument_type: Any) -> Any:
+        """A plausible Instrument: equities trade fully, an index trades only via options."""
+        kind = InstrumentType(_enum_value(instrument_type))
+        allowed, disabled = TradingPermission.BUY_AND_SELL, TradingPermission.DISABLED
+        if kind is InstrumentType.INDEX:
+            trading, fractional, options = disabled, disabled, allowed
+        elif kind is InstrumentType.EQUITY:
+            trading, fractional, options = allowed, allowed, allowed
+        elif kind is InstrumentType.OPTION:
+            trading, fractional, options = allowed, disabled, allowed
+        else:
+            trading, fractional, options = allowed, disabled, disabled
+        return Instrument(
+            instrument=OrderInstrument(symbol=symbol, type=kind),
+            trading=trading,
+            fractional_trading=fractional,
+            option_trading=options,
+            option_spread_trading=options,
+        )
 
     def get_bars(self, symbol: str, period: Any, **kwargs: Any) -> Any:
         bar = SimpleNamespace(

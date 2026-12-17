@@ -1,0 +1,1416 @@
+"""Guards that `public-bot-migrate verify` installs in every Python process of a run.
+
+How a process gets guarded (``verifier.py`` generates the files):
+
+* **The run's own Python.** verify creates a throwaway virtual environment for each run and
+  starts the bot with its interpreter. A ``.pth`` file in that environment calls
+  :func:`install` at startup, before any bot code, whatever the process's environment or
+  its ``-I``/``-E``/``-s`` flags (only ``-S`` skips it, and a launch with ``-S`` is refused).
+  ``sys.executable`` and the ``python``/``python3`` first on ``PATH`` are that interpreter,
+  so multiprocessing workers and ordinary subprocesses are guarded too.
+* **Any other Python** gets the guards from a generated ``sitecustomize`` placed first on
+  ``PYTHONPATH``. A Python that cannot import public-bot-migrate but can import the broker
+  SDK stops at startup (the run fails); one that can import neither runs, with those
+  imports blocked.
+* **Launch checks.** An audit hook puts verify's settings back into any environment a
+  process is started with, and refuses to start a Python process it can see would run
+  unguarded: another Python with ``-I``/``-E``/``-S`` or an environment that drops the
+  startup hook, directly or through ``env``, ``nice``, ``nohup``, a shell command, a script's
+  ``#!`` line and the like. The launch raises :class:`VerifyLaunchBlocked` and the run
+  fails. Other programs are not checked.
+
+The guards are never removed: they last until the process exits, so threads, atexit
+handlers and workers are covered. Every blocked write, every rule violation and every
+guarded process is appended to a shared events file, which the parent reads to decide the
+verdict. What gets patched:
+
+* ``PublicApiClient`` becomes a stand-in class. Building one returns a :class:`_GuardedSdk`
+  proxy that blocks and records every write and counts preflights; ``isinstance`` and
+  subclassing work. Mock mode wraps an offline ``MockPublicSdkClient`` per login and
+  account, and never sees the user's key; live-preflight mode wraps a real client per login
+  and account.
+* Below the client, the SDK's ``ApiClient``, ``requests``, ``urllib3``, ``http.client``
+  (``urllib``) and ``httpx`` refuse writes to Public (in mock mode, any request to Public),
+  so a client rebuilt by ``importlib.reload`` or reached through ``proxy._inner`` cannot
+  write either. ``MockPublicSdkClient`` writes are recorded when they happen.
+* ``AsyncPublicApiClient`` raises: its writes could not be guarded.
+* ``ExecutionGuard`` always runs dry-run and without the 0DTE time cutoff. A hard-coded
+  ``live=True`` (passed in or assigned later) or ``PUBLIC_LIVE=1`` set by the script is a
+  violation, which fails the run.
+* ``easy_client`` and the ``client_from_*`` aliases build a dry-run compat client.
+* ``schwab.auth`` logins and ``schwab.client.Client`` build the guarded compat client, so
+  leftover schwab-py code cannot reach Schwab. ``schwab.client.AsyncClient`` raises.
+
+verify is a safety net for a bot under migration, not a sandbox for hostile code: code that
+sets out to escape it (raw sockets, ctypes, removing these hooks) can.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import inspect
+import json
+import os
+import re
+import shlex
+import sys
+import time
+import warnings
+from collections.abc import Mapping, MutableMapping
+from dataclasses import dataclass, field
+from types import ModuleType
+from typing import Any
+from urllib.parse import unquote, urlsplit
+
+from public_bot_migrate.exceptions import MigrationError
+
+MOCK_SECRET = "verify-mock-secret"
+SECRET_VARS = ("PUBLIC_API_SECRET_KEY", "PUBLIC_COM_SECRET")
+
+WRITE_PREFIXES = ("place_", "cancel", "flatten_", "buy_")
+PREFLIGHT_PREFIXES = (
+    "perform_preflight_calculation",
+    "perform_multi_leg_preflight_calculation",
+    "preflight_",
+)
+CLIENT_FACTORIES = (
+    "easy_client",
+    "client_from_token_file",
+    "client_from_login_flow",
+    "client_from_manual_flow",
+    "client_from_access_functions",
+    "client_from_received_url",
+)
+LIVE_TRUE_VIOLATION = (
+    "GuardConfig(live=True) hard-codes live trading (verify ran it in dry-run); use "
+    "GuardConfig.from_env() so dry-run stays the default and PUBLIC_LIVE=1 turns live on"
+)
+PUBLIC_LIVE_VIOLATION = (
+    "the script set PUBLIC_LIVE=1 itself (verify ran it in dry-run); leave PUBLIC_LIVE to "
+    "the person who runs the bot"
+)
+
+# --- Which requests may reach Public ---
+
+# Public's API reads some data with POST. These paths change nothing at the broker; any
+# other POST (and every PUT and DELETE) is treated as a write, so an endpoint added to a
+# later SDK fails verify, by name, rather than slipping through.
+_SAFE_POST_PATH = re.compile(
+    r"^(?:/userapiauthservice/personal/access-tokens"
+    r"|/userapiauthservice/oauth2/token"
+    r"|/userapigateway/marketdata/[^/]+/(?:quotes|option-expirations|option-chain)"
+    r"|/userapigateway/eventcontract/summary"
+    r"|/userapigateway/option-details/[^/]+/strategy-details/quote"
+    r"|/userapigateway/trading/[^/]+/order/search"
+    r"|/userapigateway/trading/[^/]+/preflight/(?:single|multi)-leg)$"
+)
+_PREFLIGHT_PATH = re.compile(r"^/userapigateway/trading/[^/]+/preflight/(?:single|multi)-leg$")
+_READ_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+
+
+def _text(value: object) -> str:
+    if isinstance(value, (bytes, bytearray)):
+        return bytes(value).decode("latin-1")
+    return str(value)
+
+
+def _norm_host(host: object) -> str:
+    return _text(host or "").strip().strip("[]").rstrip(".").lower()
+
+
+def _host_of(url: object) -> str:
+    try:
+        return _norm_host(urlsplit(_text(url)).hostname or "")
+    except ValueError:
+        return ""
+
+
+def is_public_host(host: object) -> bool:
+    h = _norm_host(host)
+    return h == "public.com" or h.endswith(".public.com")
+
+
+def _path_of(endpoint_or_url: object) -> str:
+    text = _text(endpoint_or_url)
+    try:
+        parts = urlsplit(text)
+    except ValueError:
+        return text
+    if parts.scheme or parts.netloc:
+        return parts.path or "/"
+    return text.split("?", 1)[0].split("#", 1)[0]
+
+
+def _clean_path(path: str) -> str | None:
+    """The path, percent-decoded, or None if it has '.', '..' or empty segments (which the
+    wire could normalise into another endpoint)."""
+    segments = unquote(path).lstrip("/").split("/")
+    if segments and segments[-1] == "":
+        segments = segments[:-1]  # one trailing slash
+    if any(s in ("", ".", "..") for s in segments):
+        return None
+    return "/" + "/".join(segments)
+
+
+def is_safe_post(endpoint_or_url: object, *, prefix: str = "") -> bool:
+    """A POST that only reads, signs in or preflights. ``prefix`` is a base URL's path that
+    the SDK puts in front of every endpoint (e.g. a gateway's ``/public``)."""
+    path = _clean_path(_path_of(endpoint_or_url))
+    base = _clean_path(prefix) if prefix.strip("/") else "/"
+    if path is None or base is None:
+        return False
+    if base != "/":
+        if not path.startswith(base + "/"):
+            return False
+        path = path[len(base):]
+    return bool(_SAFE_POST_PATH.match(path))
+
+
+def is_preflight_post(endpoint_or_url: object) -> bool:
+    path = _clean_path(_path_of(endpoint_or_url))
+    return path is not None and bool(_PREFLIGHT_PATH.match(path))
+
+
+class VerifyWriteBlocked(MigrationError):
+    """Raised inside the script when it tries to change state at a broker during verify."""
+
+
+class VerifyLaunchBlocked(VerifyWriteBlocked, PermissionError):
+    """Raised inside the script when it starts a process verify could not guard."""
+
+
+class VerifyMockMissing(MigrationError, AttributeError):
+    """A read the offline mock cannot serve. Not a write; ``hasattr`` sees it as missing."""
+
+
+# --- State (an importlib.reload of this module keeps it) ---
+
+
+@dataclass
+class _State:
+    mode: str  # "mock" | "live-preflight"
+    events_path: str | None
+    boot: str | None = None
+    venv_bin: str | None = None
+    real_client_factory: str | None = None
+    proxies: list[Any] = field(default_factory=list)
+    mocks: list[Any] = field(default_factory=list)
+    clients: dict[Any, Any] = field(default_factory=dict)
+    wrapped: dict[int, Any] = field(default_factory=dict)
+    real_client_cls: Any = None
+
+
+_state: _State | None = globals().get("_state")
+
+
+def current() -> _State | None:
+    return _state
+
+
+def record(event: dict[str, Any]) -> None:
+    """Append one event to the run's events file (one atomic append, safe across processes)."""
+    path = _state.events_path if _state else None
+    if not path:
+        return
+    line = (json.dumps({**event, "pid": os.getpid()}, default=str) + "\n").encode()
+    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+    try:
+        os.write(fd, line)
+    finally:
+        os.close(fd)
+
+
+def _violation(what: str) -> None:
+    record({"t": "violation", "what": what})
+
+
+# --- The client proxy ---
+
+_STATE_ATTR = "_pbm_proxy_state"
+# Instance attributes of a real PublicApiClient. In live-preflight an assignment to one of
+# them reaches the real client (e.g. a new config); anything else a script sets stays on
+# its own client object.
+_REAL_INSTANCE_ATTRS = frozenset(
+    {"config", "api_client", "auth_manager", "price_stream", "strategy_preflight"}
+)
+
+
+class _ProxyState:
+    __slots__ = ("inner", "built", "factory", "preflight_calls", "write_attempts", "transport",
+                 "overrides")
+
+    def __init__(self, inner: Any, factory: Any) -> None:
+        self.inner = inner
+        self.built = factory is None
+        self.factory = factory
+        self.preflight_calls: list[str] = []
+        self.write_attempts: list[str] = []
+        self.transport: Any = None
+        self.overrides: dict[str, Any] = {}
+
+
+def _pstate(proxy: Any) -> _ProxyState:
+    state: _ProxyState = object.__getattribute__(proxy, _STATE_ATTR)
+    return state
+
+
+def _inner_of(proxy: Any) -> Any:
+    st = _pstate(proxy)
+    if not st.built:
+        st.built = True
+        st.inner = st.factory()
+    return st.inner
+
+
+def _is_mock(obj: Any) -> bool:
+    return any(c.__name__ == "MockPublicSdkClient" for c in type(obj).__mro__)
+
+
+def _is_real_client(obj: Any) -> bool:
+    return _state is not None and _state.mode != "mock" and obj is not None and not _is_mock(obj)
+
+
+def _real_cls_of(proxy: Any) -> Any:
+    real = getattr(type(proxy), "_pbm_real_cls", None)
+    if real is None and _state is not None:
+        real = _state.real_client_cls
+    return real
+
+
+def _block(proxy: Any, what: str) -> Any:
+    record({"t": "write", "what": what})
+    try:
+        _pstate(proxy).write_attempts.append(what)
+    except Exception:  # noqa: BLE001 - it is recorded; the write is refused either way
+        pass
+    raise VerifyWriteBlocked(
+        f"verify blocked {what}: no order may reach the broker during verification."
+    )
+
+
+class _GuardedSdk:
+    """Proxy around a Public SDK client: counts preflights, blocks and records writes."""
+
+    def __init__(self, inner: Any = None, *, factory: Any = None) -> None:
+        object.__setattr__(self, _STATE_ATTR, _ProxyState(inner, factory))
+
+    @property
+    def _inner(self) -> Any:
+        """The wrapped client, for diagnostics. Its writes are refused below the client too."""
+        return _inner_of(self)
+
+    def __getattr__(self, name: str) -> Any:
+        if name.startswith("__") or name == _STATE_ATTR or name.startswith("_public_bot_migrate_"):
+            # Not ours: dunders, and the kit's own bookkeeping, which lives on this object
+            # like on a real client (reading it never builds the wrapped client).
+            raise AttributeError(name)
+        if name.startswith(WRITE_PREFIXES):
+            # A write the real SDK has counts even when the wrapped mock lacks it.
+            real = _real_cls_of(self)
+            if (real is not None and hasattr(real, name)) or hasattr(_inner_of(self), name):
+                def blocked(*args: Any, **kwargs: Any) -> Any:
+                    return _block(self, f"{name}()")
+                return blocked
+            raise AttributeError(name)
+        st = _pstate(self)
+        if name == "api_client":
+            if st.transport is None:
+                st.transport = _GuardedTransport(getattr(_inner_of(self), "api_client", None), self)
+            return st.transport
+        try:
+            attr = getattr(_inner_of(self), name)
+        except AttributeError:
+            real = _real_cls_of(self)
+            known = name in _REAL_INSTANCE_ATTRS or (real is not None and hasattr(real, name))
+            if known and not name.startswith("_"):
+                raise VerifyMockMissing(
+                    f"verify's offline mock has no {name}; run `public-bot-migrate verify "
+                    "--live-preflight` to use Public's real read endpoints."
+                ) from None
+            raise
+        if callable(attr) and name.startswith(PREFLIGHT_PREFIXES):
+            def counted(*args: Any, **kwargs: Any) -> Any:
+                _pstate(self).preflight_calls.append(name)
+                record({"t": "preflight", "what": name})
+                return attr(*args, **kwargs)
+            return counted
+        return attr
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        if name in _REAL_INSTANCE_ATTRS:
+            inner = _inner_of(self)
+            if _is_real_client(inner):
+                setattr(inner, name, value)
+                if name == "api_client":
+                    _pstate(self).transport = None
+                    _guard_transport_in_place(inner)
+                return
+        object.__setattr__(self, name, value)
+
+
+class _GuardedTransport:
+    """The SDK's raw HTTP client as a script sees it through verify: reads and preflights only."""
+
+    def __init__(self, inner: Any, owner: Any) -> None:
+        object.__setattr__(self, "_t_inner", inner)
+        object.__setattr__(self, "_t_owner", owner)
+
+    def _real(self, name: str) -> Any:
+        inner = object.__getattribute__(self, "_t_inner")
+        if inner is None:
+            raise VerifyMockMissing(
+                f"verify's offline mock has no raw HTTP client (api_client.{name}); run "
+                "`public-bot-migrate verify --live-preflight` to use Public's real endpoints."
+            )
+        return inner
+
+    def get(self, endpoint: str, *args: Any, **kwargs: Any) -> Any:
+        return self._real("get").get(endpoint, *args, **kwargs)
+
+    def post(self, endpoint: str, *args: Any, **kwargs: Any) -> Any:
+        owner = object.__getattribute__(self, "_t_owner")
+        if not is_safe_post(endpoint):
+            return _block(owner, f"api_client.post({endpoint!r})")
+        inner = self._real("post")
+        if is_preflight_post(endpoint):
+            _pstate(owner).preflight_calls.append(f"api_client.post({endpoint})")
+            record({"t": "preflight", "what": f"api_client.post({endpoint})"})
+        return inner.post(endpoint, *args, **kwargs)
+
+    def put(self, endpoint: str, *args: Any, **kwargs: Any) -> Any:
+        return _block(object.__getattribute__(self, "_t_owner"), f"api_client.put({endpoint!r})")
+
+    def delete(self, endpoint: str, *args: Any, **kwargs: Any) -> Any:
+        return _block(
+            object.__getattribute__(self, "_t_owner"), f"api_client.delete({endpoint!r})"
+        )
+
+    def __getattr__(self, name: str) -> Any:
+        if name.startswith("__"):
+            raise AttributeError(name)
+        return getattr(self._real(name), name)  # its session and the layers below are guarded
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        inner = self._real(name)
+        setattr(inner, name, value)
+        if name == "session":
+            _guard_session(inner, value)
+
+
+def _forwarding_property(name: str) -> property:
+    def fget(self: Any) -> Any:
+        st = _pstate(self)
+        if name in st.overrides:
+            return st.overrides[name]
+        return getattr(_inner_of(self), name)
+
+    def fset(self: Any, value: Any) -> None:
+        inner = _inner_of(self)
+        if _is_real_client(inner):
+            setattr(inner, name, value)
+        else:
+            _pstate(self).overrides[name] = value
+
+    return property(fget, fset)
+
+
+def _forwarder(name: str) -> Any:
+    def method(self: Any, *args: Any, **kwargs: Any) -> Any:
+        return _GuardedSdk.__getattr__(self, name)(*args, **kwargs)
+
+    method.__name__ = name
+    return method
+
+
+def _guarded_class(real_cls: type, *, shared: Any, inner_for_subclass: Any) -> type:
+    """A stand-in for ``real_cls`` whose instances are guarded proxies.
+
+    Calling it directly returns ``shared(*args, **kwargs)`` (a cached proxy). A subclass the
+    script defines (``class BotClient(PublicApiClient)``) gets its own proxy; the wrapped
+    client is built from the arguments its ``super().__init__(...)`` passes (or, if it never
+    calls it, without arguments on first use). Its own methods and attributes, ``super()``
+    calls and ``isinstance`` work, and every write still goes through the proxy.
+    """
+    ns: dict[str, Any] = {
+        "__module__": real_cls.__module__,
+        "__qualname__": real_cls.__qualname__,
+        "__doc__": f"{real_cls.__name__} under public-bot-migrate verify (writes are blocked).",
+        "_pbm_real_cls": real_cls,
+    }
+    for name in dir(real_cls):
+        if name.startswith("_") or name == "api_client":
+            continue
+        static = inspect.getattr_static(real_cls, name)
+        if isinstance(static, property):
+            ns[name] = _forwarding_property(name)
+        elif isinstance(static, (staticmethod, classmethod)):
+            ns[name] = static
+        elif callable(static):
+            ns[name] = _forwarder(name)
+    if hasattr(real_cls, "__enter__"):
+        ns["__enter__"] = lambda self: self
+        ns["__exit__"] = lambda self, *exc: getattr(_inner_of(self), "__exit__", lambda *a: None)(
+            *exc
+        )
+
+    def __new__(cls: type, *args: Any, **kwargs: Any) -> Any:
+        if cls is guarded:
+            return shared(*args, **kwargs)
+        obj: Any = object.__new__(cls)
+        _GuardedSdk.__init__(obj, factory=inner_for_subclass)
+        if _state is not None:
+            _state.proxies.append(obj)
+        return obj
+
+    def __init__(self: Any, *args: Any, **kwargs: Any) -> None:
+        st = _pstate(self)
+        if not st.built:  # a subclass's super().__init__(...): build from its arguments
+            st.built = True
+            st.inner = inner_for_subclass(*args, **kwargs)
+
+    ns["__new__"] = __new__
+    ns["__init__"] = __init__
+    guarded = type(real_cls.__name__, (_GuardedSdk,), ns)
+    return guarded
+
+
+def _new_proxy(cls: type, inner: Any) -> Any:
+    obj: Any = object.__new__(cls)
+    _GuardedSdk.__init__(obj, inner)
+    if _state is not None:
+        _state.proxies.append(obj)
+    return obj
+
+
+def _wrap_sdk(sdk: Any) -> Any:
+    """The guarded proxy for an SDK object the script hands to ExecutionGuard itself: one per
+    object, so guards built on the same object share its bookkeeping, as they would live."""
+    if isinstance(sdk, _GuardedSdk) or _state is None:
+        return sdk
+    proxy = _state.wrapped.get(id(sdk))
+    if proxy is None or _inner_of(proxy) is not sdk:
+        proxy = _new_proxy(_GuardedSdk, sdk)
+        _state.wrapped[id(sdk)] = proxy
+    return proxy
+
+
+# --- HTTP guards below the client ---
+
+
+def _blocked_http(method: str, target: object, *, kind: str = "write", why: str = "") -> Any:
+    path = _path_of(target)
+    record({"t": kind, "what": f"HTTP {method} {path}" + (f" ({why})" if why else "")})
+    return VerifyWriteBlocked(
+        f"verify blocked HTTP {method} {path}: "
+        + (why or "during verify only reads, preflights and sign-in may reach the broker.")
+    )
+
+
+_MOCK_NO_NETWORK = "a mock run never contacts Public; use --live-preflight for real reads"
+
+
+def _check_http(method: object, host: object, target: object) -> None:
+    """One request to ``host``: nothing to Public in mock mode, reads only in live-preflight."""
+    st = _state
+    if st is None or not is_public_host(host):
+        return
+    verb = _text(method).upper()
+    if st.mode == "mock":
+        raise _blocked_http(verb, target, kind="violation", why=_MOCK_NO_NETWORK)
+    if verb in _READ_METHODS or (verb == "POST" and is_safe_post(target)):
+        return
+    raise _blocked_http(verb, target)
+
+
+def _guard_session(transport: Any, session: Any) -> None:
+    """Restrict an SDK transport's session for its own host, path prefix included (a gateway
+    in front of Public), on top of the class-level guards for Public's own hosts."""
+    if session is None or getattr(session, "_public_bot_migrate_guarded", False):
+        return
+
+    def check(method: object, url: object) -> None:
+        base = urlsplit(_text(getattr(transport, "base_url", "") or ""))
+        verb = _text(method).upper()
+        if verb in _READ_METHODS or _host_of(url) != _norm_host(base.hostname or ""):
+            return
+        if not (verb == "POST" and is_safe_post(url, prefix=base.path)):
+            raise _blocked_http(verb, url)
+
+    real_request = getattr(session, "request", None)
+    real_send = getattr(session, "send", None)
+
+    def request(method: str, url: Any, *args: Any, **kwargs: Any) -> Any:
+        check(method, url)
+        return real_request(method, url, *args, **kwargs)  # type: ignore[misc]
+
+    def send(prepared: Any, *args: Any, **kwargs: Any) -> Any:
+        check(prepared.method, prepared.url)
+        return real_send(prepared, *args, **kwargs)  # type: ignore[misc]
+
+    try:
+        if real_request is not None:
+            session.request = request
+        if real_send is not None:
+            session.send = send
+        session._public_bot_migrate_guarded = True
+    except (AttributeError, TypeError):  # pragma: no cover - a session type without __dict__
+        pass
+
+
+def _guard_transport_in_place(real_client: Any) -> None:
+    """Restrict a real client's own HTTP transport and its session, so even code that reaches
+    the unwrapped client (``proxy._inner``) can only read, preflight and sign in."""
+    transport = getattr(real_client, "api_client", None)
+    if transport is None:
+        return
+    if not getattr(transport, "_public_bot_migrate_guarded", False):
+        real_post = transport.post
+
+        def post(endpoint: str, *args: Any, **kwargs: Any) -> Any:
+            if not is_safe_post(endpoint):
+                raise _blocked_http("POST", endpoint)
+            return real_post(endpoint, *args, **kwargs)
+
+        def blocked(method: str) -> Any:
+            def call(endpoint: str, *args: Any, **kwargs: Any) -> Any:
+                raise _blocked_http(method, endpoint)
+            return call
+
+        transport.post = post
+        transport.put = blocked("PUT")
+        transport.delete = blocked("DELETE")
+        transport._public_bot_migrate_guarded = True
+    _guard_session(transport, getattr(transport, "session", None))
+
+
+def _guard_http(mode: str) -> None:
+    """Class-level guards below every client, each before a connection is made: the SDK's
+    ApiClient, requests, urllib3, http.client (and so urllib) and httpx."""
+    try:
+        import public_api_sdk.api_client as api_client_mod
+    except ImportError:  # pragma: no cover - the SDK is a dependency
+        api_client_mod = None  # type: ignore[assignment]
+    if api_client_mod is not None:
+        cls = api_client_mod.ApiClient
+        real_get, real_post = cls.get, cls.post
+
+        def get(self: Any, endpoint: str, *args: Any, **kwargs: Any) -> Any:
+            if mode == "mock":
+                raise _blocked_http("GET", endpoint, kind="violation", why=_MOCK_NO_NETWORK)
+            return real_get(self, endpoint, *args, **kwargs)
+
+        def post(self: Any, endpoint: str, *args: Any, **kwargs: Any) -> Any:
+            if not is_safe_post(endpoint):
+                raise _blocked_http("POST", endpoint)
+            if mode == "mock":  # a real client in a mock run (e.g. after importlib.reload)
+                raise _blocked_http("POST", endpoint, kind="violation", why=_MOCK_NO_NETWORK)
+            return real_post(self, endpoint, *args, **kwargs)
+
+        def blocked(method: str) -> Any:
+            def call(self: Any, endpoint: str, *args: Any, **kwargs: Any) -> Any:
+                raise _blocked_http(method, endpoint)
+            return call
+
+        cls.get = get  # type: ignore[method-assign]
+        cls.post = post  # type: ignore[method-assign]
+        cls.put = blocked("PUT")  # type: ignore[method-assign]
+        cls.delete = blocked("DELETE")  # type: ignore[method-assign]
+
+    import http.client
+
+    real_putrequest = http.client.HTTPConnection.putrequest
+
+    def putrequest(self: Any, method: str, url: str, *args: Any, **kwargs: Any) -> Any:
+        _check_http(method, _host_of(url) or getattr(self, "_tunnel_host", None) or self.host, url)
+        return real_putrequest(self, method, url, *args, **kwargs)
+
+    http.client.HTTPConnection.putrequest = putrequest  # type: ignore[method-assign]
+
+    try:
+        import requests
+    except ImportError:  # pragma: no cover - a dependency of the SDK
+        requests = None  # type: ignore[assignment]
+    if requests is not None:
+        real_send = requests.Session.send
+
+        def session_send(self: Any, request: Any, *args: Any, **kwargs: Any) -> Any:
+            _check_http(request.method, _host_of(request.url), request.url)
+            return real_send(self, request, *args, **kwargs)
+
+        requests.Session.send = session_send  # type: ignore[method-assign]
+
+    try:
+        import urllib3.connectionpool
+    except ImportError:  # pragma: no cover - a dependency of requests
+        pass
+    else:
+        pool = urllib3.connectionpool.HTTPConnectionPool
+        real_urlopen = pool.urlopen
+
+        def urlopen(self: Any, method: str, url: str, *args: Any, **kwargs: Any) -> Any:
+            _check_http(method, _host_of(url) or self.host, url)
+            return real_urlopen(self, method, url, *args, **kwargs)
+
+        pool.urlopen = urlopen  # type: ignore[method-assign]
+
+    try:  # the SDK's async client, schwab-py and bot code may use httpx
+        import httpx
+    except ImportError:
+        return
+    real_handle = httpx.HTTPTransport.handle_request
+    real_async_handle = httpx.AsyncHTTPTransport.handle_async_request
+
+    def handle_request(self: Any, request: Any) -> Any:
+        _check_http(request.method, request.url.host, request.url.raw_path)
+        return real_handle(self, request)
+
+    async def handle_async_request(self: Any, request: Any) -> Any:
+        _check_http(request.method, request.url.host, request.url.raw_path)
+        return await real_async_handle(self, request)
+
+    httpx.HTTPTransport.handle_request = handle_request  # type: ignore[method-assign]
+    httpx.AsyncHTTPTransport.handle_async_request = handle_async_request  # type: ignore[method-assign]
+
+
+# --- Process launches ---
+
+_LAUNCH_EVENTS = frozenset(
+    {"subprocess.Popen", "os.posix_spawn", "os.exec", "os.system", "_posixsubprocess.fork_exec"}
+)
+_PYTHON_NAME = re.compile(r"^(?:python|pypy)[\d.]*t?(?:-dbg)?(?:\.exe)?$", re.IGNORECASE)
+_SHELLS = frozenset({"sh", "bash", "zsh", "dash", "ksh", "mksh", "ash", "fish"})
+_ASSIGNMENT = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$", re.DOTALL)
+# macOS: either makes a venv's Python start as another interpreter, skipping its .pth files.
+_LAUNCHER_VARS = ("__PYVENV_LAUNCHER__", "PYTHONEXECUTABLE")
+_WRAPPERS = frozenset({
+    "nohup", "setsid", "caffeinate", "time", "command", "builtin", "exec", "nice", "ionice",
+    "chrt", "taskset", "stdbuf", "timeout", "flock", "xargs", "arch",
+})
+_WRAPPER_VALUE_OPTS = frozenset({
+    "-n", "-s", "-k", "-c", "-p", "-I", "-L", "-P", "-d", "-E", "-w", "-t", "-a", "-i", "-o",
+    "-e", "--signal", "--kill-after",
+})
+_WRAPPER_POSITIONAL = frozenset({"timeout", "chrt", "taskset", "flock"})
+_ENV_CLEARING = frozenset({"sudo", "doas", "su", "runuser"})
+_RUNNERS = frozenset({"uv", "poetry", "pipenv", "pdm", "hatch", "conda", "mamba", "rye", "pixi"})
+
+
+def _launch_refused(what: str) -> VerifyLaunchBlocked:
+    message = f"verify refused to start a process it could not guard: {what}"
+    _violation(message)
+    return VerifyLaunchBlocked(message)
+
+
+def _decode(value: Any) -> str:
+    return os.fsdecode(value) if isinstance(value, (bytes, os.PathLike)) else str(value)
+
+
+def _env_get(env: Any, name: str) -> str | None:
+    if env is None:
+        return None
+    for key in (name, os.fsencode(name)):
+        try:
+            value = env.get(key)
+        except (TypeError, AttributeError, ValueError):
+            value = None
+        if value is not None:
+            return _decode(value)
+    return None
+
+
+def _env_items(env: Any) -> dict[str, str]:
+    try:
+        return {_decode(k): _decode(env[k]) for k in list(env)}
+    except Exception:  # noqa: BLE001 - an unreadable mapping counts as empty
+        return {}
+
+
+def _repair_env(env: MutableMapping[Any, Any], *, putenv: bool = False) -> None:
+    """Put verify's settings back into an environment the script built or edited: the
+    startup hook first on PYTHONPATH, the run's Python first on PATH, PUBLIC_LIVE=0, in mock
+    mode a key that is not the user's, and no variable that makes a venv's Python skip its
+    startup. ``putenv`` also writes them to this process's C environment (``os.environ``)."""
+    st = _state
+    if st is None:
+        return
+    as_bytes = any(isinstance(k, bytes) for k in list(env))
+
+    def put(name: str, value: str | None) -> None:
+        for key in (name, os.fsencode(name)):  # drop every spelling, then set one
+            try:
+                del env[key]
+            except (KeyError, TypeError):
+                pass
+        if value is not None:
+            env[os.fsencode(name) if as_bytes else name] = os.fsencode(value) if as_bytes else value
+        if putenv:
+            if value is None:
+                os.unsetenv(name)
+            else:
+                os.putenv(name, value)
+
+    put("PUBLIC_LIVE", "0")
+    if st.mode == "mock":
+        for name in SECRET_VARS:
+            put(name, MOCK_SECRET)
+    for name in _LAUNCHER_VARS:
+        if _env_get(env, name) is not None or putenv:
+            put(name, None)
+    for name, first in (("PYTHONPATH", st.boot), ("PATH", st.venv_bin)):
+        if first:
+            parts = [p for p in (_env_get(env, name) or "").split(os.pathsep) if p and p != first]
+            put(name, os.pathsep.join([first, *parts]))
+
+
+def _resolve(cmd: str, env: Mapping[str, str], cwd: object = None) -> str | None:
+    if not cmd:
+        return None
+    if "/" in cmd:
+        return os.path.abspath(os.path.join(_decode(cwd) if cwd else os.getcwd(), cmd))
+    search = env.get("PATH")
+    for folder in (search if search is not None else os.defpath).split(os.pathsep):
+        candidate = os.path.join(folder or ".", cmd)
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return os.path.abspath(candidate)
+    return None
+
+
+def _is_overlay(path: str | None) -> bool:
+    st = _state
+    if not path or st is None or not st.venv_bin:
+        return False
+    try:
+        return os.path.realpath(os.path.dirname(path)) == os.path.realpath(st.venv_bin)
+    except (OSError, ValueError):
+        return False
+
+
+def _is_python(path: str | None, name: str) -> bool:
+    if _PYTHON_NAME.match(name):
+        return True
+    if not path:
+        return False
+    try:
+        known = {os.path.realpath(sys.executable)}
+        base = getattr(sys, "_base_executable", None)
+        if base:
+            known.add(os.path.realpath(base))
+        return os.path.realpath(path) in known
+    except (OSError, ValueError):
+        return False
+
+
+def _python_flags(argv: list[str]) -> set[str]:
+    """Which of -I, -E, -S a Python command line uses."""
+    found: set[str] = set()
+    i = 1
+    while i < len(argv):
+        arg = argv[i]
+        if arg == "--" or not arg.startswith("-") or arg == "-":
+            break
+        if arg.startswith("--"):
+            i += 2 if arg == "--check-hash-based-pycs" else 1
+            continue
+        letters = arg[1:]
+        for pos, ch in enumerate(letters):
+            if ch in "IES":
+                found.add(ch)
+            if ch in "cm":
+                return found  # the rest is the program and its arguments
+            if ch in "WX":
+                if pos == len(letters) - 1:
+                    i += 1  # the option's value is the next argument
+                break
+        i += 1
+    return found
+
+
+def _shebang(path: str) -> list[str] | None:
+    try:
+        with open(path, "rb") as fh:
+            head = fh.read(512)
+    except (OSError, ValueError):
+        return None
+    if not head.startswith(b"#!"):
+        return None
+    return head[2:].split(b"\n", 1)[0].decode("utf-8", "replace").split() or None
+
+
+def _skip_options(argv: list[str], start: int) -> int:
+    i = start
+    while i < len(argv) and argv[i].startswith("-") and argv[i] != "-":
+        if argv[i] == "--":
+            return i + 1
+        i += 2 if argv[i] in _WRAPPER_VALUE_OPTS else 1
+    return i
+
+
+def _check_command(argv: list[Any], executable: Any, env: Mapping[str, str], cwd: object = None,
+                   *, other_venv: bool = False, depth: int = 0) -> None:
+    """Refuse (raise) a command that would start a Python process without the guards.
+
+    ``env`` is the environment the command starts with. Wrappers (``env``, ``nice``, a
+    shell's ``-c`` command, a ``#!`` line, ...) are followed to the program they run.
+    """
+    if depth > 16 or not argv:
+        return
+    args = [_decode(a) for a in argv]
+    target = _decode(executable) if executable is not None else args[0]
+    name = os.path.basename(target)
+
+    def follow(rest: list[str], new_env: Mapping[str, str] | None = None, **kw: Any) -> None:
+        _check_command(rest, None, env if new_env is None else new_env, cwd,
+                       other_venv=kw.get("other_venv", other_venv), depth=depth + 1)
+
+    if name == "env":
+        new_env = dict(env)
+        i = 1
+        while i < len(args):
+            arg = args[i]
+            if arg in ("-i", "-", "--ignore-environment"):
+                new_env = {}
+            elif arg in ("-u", "--unset") and i + 1 < len(args):
+                new_env.pop(args[i + 1], None)
+                i += 1
+            elif arg.startswith("--unset="):
+                new_env.pop(arg.split("=", 1)[1], None)
+            elif arg.startswith("-u") and len(arg) > 2:
+                new_env.pop(arg[2:], None)
+            elif arg in ("-C", "--chdir", "-P") and i + 1 < len(args):
+                i += 1
+            elif arg in ("-S", "--split-string") and i + 1 < len(args):
+                args = [*args[:i], *shlex.split(args[i + 1]), *args[i + 2:]]
+                continue
+            elif arg == "--":
+                i += 1
+                break
+            elif arg.startswith("-"):
+                pass
+            elif _ASSIGNMENT.match(arg):
+                key, value = _ASSIGNMENT.match(arg).groups()  # type: ignore[union-attr]
+                new_env[key] = value
+            else:
+                break
+            i += 1
+        follow(args[i:], new_env)
+        return
+    if name in _WRAPPERS:
+        start = _skip_options(args, 1)
+        if name in _WRAPPER_POSITIONAL and start < len(args):
+            start += 1  # the duration, priority, mask or lock file
+        follow(args[start:], {} if name == "exec" and "-c" in args[1:start] else None)
+        return
+    if name in _ENV_CLEARING:
+        keeps = any(a in ("-E", "--preserve-env") or a.startswith("--preserve-env=") for a in args)
+        follow(args[_skip_options(args, 1):], None if keeps else {})
+        return
+    if name in _RUNNERS:
+        if "run" in args[1:]:
+            follow(args[_skip_options(args, args.index("run") + 1):], other_venv=True)
+        return
+    if name in _SHELLS:
+        command = _shell_c_argument(args)
+        if command is not None:
+            _check_shell_command(command, env, cwd, depth=depth + 1)
+        return
+    path = _resolve(target, env, cwd)
+    if _is_python(path, name):
+        # Inside `uv run` and the like a bare `python` is that tool's environment's, not ours.
+        _check_python(args, None if other_venv and "/" not in target else path, env)
+        return
+    if path and os.path.isfile(path) and os.access(path, os.X_OK):
+        interpreter = _shebang(path)
+        if interpreter:
+            follow([*interpreter, path, *args[1:]])
+
+
+def _shell_c_argument(args: list[str]) -> str | None:
+    """The command string of ``sh -c CMD`` (any option cluster with ``c``: -lc, -ec, ...)."""
+    has_c = False
+    i = 1
+    while i < len(args):
+        arg = args[i]
+        if arg == "--":
+            i += 1
+            break
+        if arg in ("-o", "+o", "-O", "+O", "--rcfile", "--init-file"):
+            i += 2
+            continue
+        if arg.startswith("--"):
+            i += 1
+            continue
+        if len(arg) > 1 and arg[0] in "-+":
+            has_c = has_c or (arg[0] == "-" and "c" in arg[1:])
+            i += 1
+            continue
+        break
+    return args[i] if has_c and i < len(args) else None
+
+
+def _check_python(argv: list[str], path: str | None, env: Mapping[str, str]) -> None:
+    flags = _python_flags(argv)
+    shown = " ".join(argv[:4])
+    if "S" in flags:
+        raise _launch_refused(f"Python started with -S skips every startup hook ({shown})")
+    for var in _LAUNCHER_VARS:
+        if env.get(var):
+            raise _launch_refused(f"Python started with {var} set skips its startup hook ({shown})")
+    if _is_overlay(path):
+        return  # the run's own Python installs the guards whatever its environment
+    st = _state
+    boot = st.boot if st is not None else None
+    if flags & {"I", "E"}:
+        raise _launch_refused(f"another Python started with -I/-E ignores PYTHONPATH ({shown})")
+    if not boot or (env.get("PYTHONPATH") or "").split(os.pathsep)[0] != boot:
+        raise _launch_refused(
+            f"another Python ({shown}) would start with an environment that drops the verify "
+            "startup hook; run it with sys.executable, or keep PYTHONPATH"
+        )
+
+
+_UNKNOWN = "\0unknown"
+
+
+def _expand(value: str, env: Mapping[str, str]) -> str:
+    if "$(" in value or "`" in value:
+        return _UNKNOWN
+
+    def sub(match: re.Match[str]) -> str:
+        return env.get(match.group(1) or match.group(2), "")
+
+    return re.sub(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)", sub, value)
+
+
+def _check_shell_command(command: str, env: Mapping[str, str], cwd: object = None, *,
+                         depth: int = 0) -> None:
+    """Follow each simple command of a shell command line, with the variables it sets."""
+    try:
+        lexer = shlex.shlex(command.replace("\n", ";"), posix=True, punctuation_chars=";&|()<>")
+        lexer.whitespace_split = True
+        lexer.commenters = ""
+        tokens = list(lexer)
+    except ValueError:
+        tokens = command.split()
+    shell_env = dict(env)
+
+    def run(words: list[str]) -> None:
+        assigns: dict[str, str] = {}
+        i = 0
+        while i < len(words) and _ASSIGNMENT.match(words[i]):
+            key, value = _ASSIGNMENT.match(words[i]).groups()  # type: ignore[union-attr]
+            assigns[key] = _expand(value, {**shell_env, **assigns})
+            i += 1
+        rest = words[i:]
+        if not rest:
+            shell_env.update(assigns)  # exported variables keep the change for what follows
+            return
+        head = rest[0]
+        if head in ("export", "declare", "typeset", "readonly", "local"):
+            for arg in rest[1:]:
+                match = _ASSIGNMENT.match(arg)
+                if match:
+                    shell_env[match.group(1)] = _expand(match.group(2), shell_env)
+                elif head == "export" and "-n" in rest[1:] and not arg.startswith("-"):
+                    shell_env.pop(arg, None)
+            return
+        if head == "unset":
+            for arg in rest[1:]:
+                if not arg.startswith("-"):
+                    shell_env.pop(arg, None)
+            return
+        words_env = {**shell_env, **assigns}
+        _check_command([_expand(w, words_env) for w in rest], None, words_env, cwd,
+                       depth=depth + 1)
+
+    words: list[str] = []
+    redirect = False
+    for token in tokens:
+        if redirect:
+            redirect = False
+            continue
+        if token and set(token) <= set(";&|()"):
+            run(words)
+            words = []
+        elif token and set(token) <= set("<>&"):
+            redirect = True  # the next token is the redirection's target
+        else:
+            words.append(token)
+    run(words)
+
+
+def _check_launch(event: str, args: tuple[Any, ...]) -> None:
+    if event == "os.system":
+        _repair_env(os.environ, putenv=True)
+        _check_shell_command(_decode(args[0]), _env_items(os.environ))
+        return
+    if event == "subprocess.Popen":
+        executable, argv, cwd, env = args
+        if env is None or env is os.environ:
+            _repair_env(os.environ, putenv=True)  # the child inherits this environment
+            env = os.environ
+        elif isinstance(env, MutableMapping):
+            _repair_env(env)  # subprocess reads the mapping after this event
+        argv_list = [argv] if isinstance(argv, (str, bytes, os.PathLike)) else list(argv)
+        _check_command(argv_list, executable, _env_items(env), cwd)
+        return
+    if event == "_posixsubprocess.fork_exec":  # (args, executables, env list or None, ...)
+        argv, executables, env_list = args[0], args[1], args[2]
+        if env_list is None:
+            _repair_env(os.environ, putenv=True)
+            env = _env_items(os.environ)
+        else:
+            env = {}
+            for entry in env_list:
+                key, sep, value = _decode(entry).partition("=")
+                if sep and key not in env:
+                    env[key] = value
+        exe = executables[0] if executables else None
+        _check_command(list(argv), exe, env)
+        return
+    # os.posix_spawn / os.exec: (path, argv, env). The environment is already converted, so
+    # it can only be checked here. None means this process's own environment.
+    path, argv, env = args
+    if env is None:
+        _repair_env(os.environ, putenv=True)
+        env = os.environ
+    argv_list = [argv] if isinstance(argv, (str, bytes, os.PathLike)) else list(argv)
+    _check_command(argv_list, path, _env_items(env))
+
+
+def _audit_hook(event: str, args: tuple[Any, ...]) -> None:
+    if event not in _LAUNCH_EVENTS or _state is None:
+        return
+    try:
+        _check_launch(event, args)
+    except VerifyLaunchBlocked:
+        raise  # the process is not started
+    except Exception as exc:  # noqa: BLE001 - fail closed: a launch verify cannot read is refused
+        raise _launch_refused(
+            f"verify could not check the launch ({type(exc).__name__}: {exc})"
+        ) from exc
+
+
+# --- Process tracking ---
+
+
+def _track_process() -> None:
+    try:
+        pgid: int | None = os.getpgid(0)
+    except OSError:
+        pgid = None
+    record({"t": "proc_start", "pgid": pgid, "start": time.time()})
+
+
+def _record_child(pid: Any, started: float) -> None:
+    if isinstance(pid, int) and pid > 1:  # os.fork returns 0 in the child; it records itself
+        record({"t": "proc_start", "child_pid": pid, "start": started})
+
+
+def _track_launches() -> None:
+    """Record each child's pid in the parent as soon as it exists, so verify waits for (and
+    can stop) a worker before or without its own startup hook running."""
+    import subprocess
+
+    real_popen_init = subprocess.Popen.__init__
+
+    def popen_init(self: Any, *args: Any, **kwargs: Any) -> None:
+        started = time.time()
+        real_popen_init(self, *args, **kwargs)
+        _record_child(getattr(self, "pid", None), started)
+
+    subprocess.Popen.__init__ = popen_init  # type: ignore[method-assign]
+
+    def wrap(name: str) -> None:
+        real = getattr(os, name, None)
+        if real is None:
+            return
+
+        def spawn(*args: Any, **kwargs: Any) -> Any:
+            started = time.time()
+            result = real(*args, **kwargs)
+            _record_child(result[0] if isinstance(result, tuple) else result, started)
+            return result
+
+        setattr(os, name, spawn)
+
+    for name in ("posix_spawn", "posix_spawnp", "fork", "forkpty"):
+        wrap(name)
+
+    # multiprocessing's spawn and forkserver start methods launch Python here, with no audit
+    # event before Python 3.13: check and repair the launch, and record the worker.
+    import multiprocessing.util as mp_util
+
+    real_spawnv = mp_util.spawnv_passfds
+
+    def spawnv_passfds(path: Any, args: Any, passfds: Any) -> Any:
+        _repair_env(os.environ, putenv=True)
+        _check_command(list(args), path, _env_items(os.environ))
+        started = time.time()
+        pid = real_spawnv(path, args, passfds)
+        _record_child(pid, started)
+        return pid
+
+    mp_util.spawnv_passfds = spawnv_passfds
+
+
+# --- Installation ---
+
+
+def _import(path: str) -> Any:
+    module_name, _, attr = path.partition(":")
+    module = __import__(module_name, fromlist=[attr])
+    return getattr(module, attr)
+
+
+def install(config: Mapping[str, Any]) -> _State:
+    """Install the guards in this process (idempotent). ``config`` is the run's settings,
+    embedded in the startup files verify generates."""
+    global _state
+    if _state is not None:
+        return _state
+    mode = str(config["mode"])
+    state = _State(
+        mode=mode,
+        events_path=config.get("events"),
+        boot=config.get("boot"),
+        venv_bin=config.get("venv_bin"),
+        real_client_factory=config.get("real_client_factory"),
+    )
+    _state = state
+    _track_process()
+    os.register_at_fork(after_in_child=_track_process)
+    _repair_env(os.environ, putenv=True)
+    sys.addaudithook(_audit_hook)
+    _track_launches()
+
+    import public_api_sdk
+    import public_api_sdk.async_public_api_client as async_client_mod
+    import public_api_sdk.public_api_client as sdk_client_mod
+
+    import public_bot_migrate
+    import public_bot_migrate.compat as compat_pkg
+    import public_bot_migrate.compat.client as compat_mod
+    import public_bot_migrate.compat.mock_sdk as mock_mod
+    import public_bot_migrate.guard as guard_pkg
+    import public_bot_migrate.guard.engine as engine_mod
+    from public_bot_migrate.compat.client import SchwabCompatClient
+    from public_bot_migrate.guard.config import GuardConfig
+
+    _guard_http(mode)
+
+    real_client_cls = sdk_client_mod.PublicApiClient
+    real_mock_cls = mock_mod.MockPublicSdkClient
+    state.real_client_cls = real_client_cls
+    _record_mock_writes(real_mock_cls)
+
+    def account_of(*args: Any, **kwargs: Any) -> str | None:
+        cfg = kwargs.get("config", args[1] if len(args) > 1 else None)
+        return getattr(cfg, "default_account_number", None) or os.environ.get("PUBLIC_ACCOUNT_ID")
+
+    def new_mock(*args: Any, **kwargs: Any) -> Any:
+        account = account_of(*args, **kwargs)
+        mock = real_mock_cls(account_id=account) if account else real_mock_cls()
+        state.mocks.append(mock)
+        return mock
+
+    def real_inner(*args: Any, **kwargs: Any) -> Any:
+        """A real client (or the test seam's stand-in), restricted to reads and preflights."""
+        if state.real_client_factory:
+            real = _import(state.real_client_factory)(*args, **kwargs)
+        elif args or kwargs:
+            real = real_client_cls(*args, **kwargs)
+        else:
+            secret = next((os.environ[n] for n in SECRET_VARS if os.environ.get(n)), None)
+            if not secret:
+                raise MigrationError("--live-preflight needs PUBLIC_API_SECRET_KEY.")
+            real = real_client_cls(
+                public_api_sdk.ApiKeyAuthConfig(api_secret_key=secret),
+                config=public_api_sdk.PublicApiClientConfiguration(
+                    default_account_number=os.environ.get("PUBLIC_ACCOUNT_ID")
+                ),
+            )
+        _guard_transport_in_place(real)
+        return real
+
+    def inner_for(*args: Any, **kwargs: Any) -> Any:
+        return new_mock(*args, **kwargs) if mode == "mock" else real_inner(*args, **kwargs)
+
+    def identity(*args: Any, **kwargs: Any) -> tuple[Any, ...]:
+        auth = kwargs.get("auth_config", args[0] if args else None)
+        cfg = kwargs.get("config", args[1] if len(args) > 1 else None)
+        secret = getattr(auth, "api_secret_key", None) or (id(auth) if auth is not None else None)
+        return (secret, account_of(*args, **kwargs), getattr(cfg, "base_url", None))
+
+    def shared_client(*args: Any, **kwargs: Any) -> Any:
+        key = identity(*args, **kwargs)
+        if key not in state.clients:
+            state.clients[key] = _new_proxy(public_client_cls, inner_for(*args, **kwargs))
+        return state.clients[key]
+
+    public_client_cls = _guarded_class(
+        real_client_cls, shared=shared_client, inner_for_subclass=inner_for
+    )
+
+    def own_mock(*args: Any, **kwargs: Any) -> Any:
+        mock = real_mock_cls(*args, **kwargs)
+        state.mocks.append(mock)
+        return mock
+
+    def shared_mock(*args: Any, **kwargs: Any) -> Any:
+        return _new_proxy(mock_client_cls, own_mock(*args, **kwargs))
+
+    mock_client_cls = _guarded_class(real_mock_cls, shared=shared_mock, inner_for_subclass=own_mock)
+
+    def async_client_unsupported(*args: Any, **kwargs: Any) -> Any:
+        raise MigrationError(
+            "verify does not support AsyncPublicApiClient yet: ExecutionGuard is synchronous, so "
+            "writes from an async client could not be guarded. Use PublicApiClient."
+        )
+
+    orig_from_env = vars(GuardConfig)["from_env"].__func__
+
+    def dry_run_from_env(cls: type[GuardConfig]) -> GuardConfig:
+        cfg = orig_from_env(cls)
+        if cfg.live is True:
+            _violation(PUBLIC_LIVE_VIOLATION)
+        return dataclasses.replace(cfg, live=False, zero_dte_cutoff_et=None)
+
+    guard_cls = engine_mod.ExecutionGuard
+    orig_guard_init = guard_cls.__init__
+
+    def get_config(self: Any) -> Any:
+        return self.__dict__.get("_pbm_verify_config")
+
+    def set_config(self: Any, value: Any) -> None:
+        if getattr(value, "live", False) is True:
+            _violation(LIVE_TRUE_VIOLATION)
+        self.__dict__["_pbm_verify_config"] = dataclasses.replace(
+            value, live=False, zero_dte_cutoff_et=None
+        )
+
+    def guarded_init(self: Any, sdk_client: Any, *args: Any, **kwargs: Any) -> None:
+        orig_guard_init(self, _wrap_sdk(sdk_client), *args, **kwargs)
+
+    def easy_client(*args: Any, **kwargs: Any) -> SchwabCompatClient:
+        cfg = kwargs.get("guard_config") or GuardConfig.from_env()
+        account = (
+            kwargs.get("account_id")
+            or os.environ.get("PUBLIC_ACCOUNT_ID")
+            or os.environ.get("PUBLIC_COM_ACCOUNT_ID")
+        )
+        sdk = kwargs.get("sdk_client")
+        if sdk is None:
+            secret: str = MOCK_SECRET
+            if mode != "mock":
+                secret = kwargs.get("public_api_secret_key") or next(
+                    (os.environ[n] for n in SECRET_VARS if os.environ.get(n)), ""
+                )
+                if not secret:
+                    raise MigrationError("--live-preflight needs PUBLIC_API_SECRET_KEY.")
+            sdk = shared_client(
+                public_api_sdk.ApiKeyAuthConfig(api_secret_key=secret),
+                config=public_api_sdk.PublicApiClientConfiguration(default_account_number=account),
+            )
+            if mode == "mock":
+                account = account or _inner_of(sdk).account_id
+        return SchwabCompatClient(sdk, default_account_id=account, guard_config=cfg)
+
+    for module in (public_api_sdk, sdk_client_mod, compat_mod):
+        setattr(module, "PublicApiClient", public_client_cls)
+    for module in (public_api_sdk, async_client_mod):
+        setattr(module, "AsyncPublicApiClient", async_client_unsupported)
+    GuardConfig.from_env = classmethod(dry_run_from_env)  # type: ignore[method-assign, assignment]
+    setattr(guard_cls, "config", property(get_config, set_config))
+    guard_cls.__init__ = guarded_init  # type: ignore[method-assign]
+    for module in (public_bot_migrate, compat_pkg, compat_mod):
+        for name in CLIENT_FACTORIES:
+            if hasattr(module, name):
+                setattr(module, name, easy_client)
+    for module in (public_bot_migrate, compat_pkg, mock_mod):
+        setattr(module, "MockPublicSdkClient", mock_client_cls)
+    del guard_pkg  # imported so every module that re-exports ExecutionGuard is loaded first
+
+    _install_schwab_guards(easy_client)
+    return state
+
+
+def _record_mock_writes(mock_cls: type) -> None:
+    """Record each MockPublicSdkClient write when it happens, in any process or thread, so a
+    write that reaches a mock directly (``proxy._inner``) still fails the run."""
+    for name in dir(mock_cls):
+        real = getattr(mock_cls, name, None)
+        if not name.startswith(WRITE_PREFIXES) or not callable(real):
+            continue
+        if getattr(real, "_pbm_recorded", False):
+            continue
+
+        def make(method_name: str, method: Any) -> Any:
+            def recorded(self: Any, *args: Any, **kwargs: Any) -> Any:
+                record({"t": "write", "what": f"mock broker {method_name}()"})
+                return method(self, *args, **kwargs)
+
+            recorded._pbm_recorded = True  # type: ignore[attr-defined]
+            recorded.__name__ = method_name
+            return recorded
+
+        setattr(mock_cls, name, make(name, real))
+
+
+def _install_schwab_guards(easy_client: Any) -> None:
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            import schwab
+            import schwab.auth as real_auth
+            import schwab.client
+            import schwab.client.asynchronous
+            import schwab.client.synchronous
+    except ImportError:
+        return
+    fake_auth = ModuleType("schwab.auth")
+    fake_auth.__doc__ = "Replaced by public-bot-migrate verify: logins return a dry-run Public client."
+    for name in dir(real_auth):
+        if not name.startswith("__"):
+            setattr(fake_auth, name, getattr(real_auth, name))
+    for name in CLIENT_FACTORIES:
+        setattr(fake_auth, name, easy_client)
+    sys.modules["schwab.auth"] = fake_auth
+    schwab.auth = fake_auth
+
+    real_client = schwab.client.synchronous.Client
+    real_async = schwab.client.asynchronous.AsyncClient
+
+    class Client(real_client):  # type: ignore[misc, valid-type]
+        """schwab.client.Client under verify: builds the guarded Public compat client."""
+
+        def __new__(cls, *args: Any, **kwargs: Any) -> Any:
+            return easy_client()
+
+    class AsyncClient(real_async):  # type: ignore[misc, valid-type]
+        def __new__(cls, *args: Any, **kwargs: Any) -> Any:
+            raise MigrationError(
+                "verify does not support schwab.client.AsyncClient: its orders would bypass "
+                "the guard. Migrate to public_bot_migrate (Path A) or publicdotcom-py (Path B)."
+            )
+
+    for module in (schwab.client, schwab.client.synchronous, fake_auth):
+        setattr(module, "Client", Client)
+    for module in (schwab.client, schwab.client.asynchronous, fake_auth):
+        setattr(module, "AsyncClient", AsyncClient)
+
+
+def summary() -> dict[str, Any]:
+    """Counts for this process, reported by the verify child at the end of the script."""
+    from public_bot_migrate.guard.engine import shared_simulated_book
+
+    state = _state
+    if state is None:
+        return {}
+    books = {id(b): b for b in (shared_simulated_book(p) for p in state.proxies)}
+    simulated = sum(
+        1 for book in books.values() for sim in book.values() if sim.translated is not None
+    )
+    return {
+        "simulated_orders": simulated,
+        "placed_orders": sum(len(getattr(m, "placed_orders", ())) for m in state.mocks),
+    }
