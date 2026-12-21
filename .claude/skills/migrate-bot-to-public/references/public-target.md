@@ -124,6 +124,8 @@ Errors to handle (import from `public_bot_migrate`):
 - `ReplaceIncompleteError` (has `.replacement_order_id`): the cancel, or the atomic replace, was sent but the outcome isn't confirmed. Read the original order, and the replacement if set. If the original is still `NEW`, replace it again with a fresh `order_id`, which changes that same order. Never submit the replacement as a new order while the original may be working: both could fill. The guard refuses that after an unclear atomic replace, and after one that was applied.
 - `DryRunBlockedError`: only with `raise_on_dry_run=True`.
 
+**Same-day options:** a `DAY` order in an option that expires today reads back from Public as `GTD`, ending that afternoon. The guard and Path A treat the two as the same, but bot code that compares `time_in_force` itself must accept both.
+
 Status vocabulary (`OrderStatus`): `NEW, PARTIALLY_FILLED, FILLED, CANCELLED, QUEUED_CANCELLED, PENDING_CANCEL, PENDING_REPLACE, REPLACED, REJECTED, EXPIRED, UNKNOWN`. Map the source broker's statuses onto these by meaning. `UNKNOWN` means "don't act yet", not "dead". `REPLACED` ends that id only: keep following the replacement.
 
 ### Keeping a working order safe
