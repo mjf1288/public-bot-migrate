@@ -1,4 +1,4 @@
-# public-bot-migrate — 10-Minute Schwab-to-Public API Migration Kit
+# public-bot-migrate — 10-Minute Public API Migration Kit
 
 Move active `schwab-py` (and legacy `tda-api`) Python options bots to the [Public.com API](https://public.com/api) in minutes — without 7-day OAuth re-logins, with `$0` commissions and up to `$0.10` per contract in API rebates on stock & ETF options.
 
