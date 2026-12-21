@@ -56,7 +56,7 @@ DONE = {"FILLED", "CANCELLED", "REJECTED", "EXPIRED", "REPLACED"}
 
 CHECKS = {
     "equity": "limit buy of 1 share at half the price: replace twice, then cancel",
-    "option": "limit buy of 1 call at $0.05: replace the price, then the quantity, then cancel",
+    "option": "limit buy of 1 call at $0.05: replace the price twice, then the quantity, then cancel",
     "spread": "2 call spreads at $0.05: read back, replace twice, then cancel",
     "ratio": "a 1x2 call ratio spread at $0.05: read back, replace twice, then cancel",
     "same-day": "limit buy of 1 call that expires today at $0.05, as DAY: replace twice, then cancel",
@@ -64,7 +64,7 @@ CHECKS = {
     "bracket": "BUYS 1 share with a target and a stop: try to move each, cancel, sell the share",
 }
 
-# What staging answered in November 2026 (None: not known yet, so this run settles it).
+# What staging answered in November and December 2026 (None: not known yet, so this run settles it).
 _REPLACE = {
     "replace answers with the original id": True,
     "original id shows the new terms": True,
@@ -72,11 +72,12 @@ _REPLACE = {
     "second replace of the same order works": None,
     "same request again changes nothing": True,
     "same request id with other terms is refused": True,
-    "cancel by the original id works": None,
+    "refusal code of a reused request id": 163,
+    "cancel by the original id works": True,
 }
 EXPECTED: dict[str, dict[str, Any]] = {
     "equity": _REPLACE,
-    "option": _REPLACE,
+    "option": {**_REPLACE, "quantity can be changed": None},
     "spread": {
         **_REPLACE, "instrument type": "MULTI_LEG_INSTRUMENT", "side": "BUY",
         "quantity": "2", "leg ratios": None,
@@ -91,8 +92,9 @@ EXPECTED: dict[str, dict[str, Any]] = {
         "STOP: keeps its bracket id": True, "STOP: second move accepted": None,
     },
     "bracket": {
-        "exits found": 2, "LIMIT: move accepted": False, "LIMIT: old price kept": True,
-        "STOP: move accepted": False, "STOP: old price kept": True,
+        "exits found": 2, "LIMIT: move accepted": False, "LIMIT: refusal code": 101,
+        "LIMIT: old price kept": True, "STOP: move accepted": False, "STOP: refusal code": 101,
+        "STOP: old price kept": True,
         "exits still open after the attempts": 2,
     },
 }
@@ -112,23 +114,37 @@ def number(value: Any) -> str:
 
 class Run:
     def __init__(self, client: Any, *, equity: str, underlying: str, timeout: float = 30.0,
-                 pause: float = 1.0) -> None:
+                 pause: float = 1.0, account: str = "") -> None:
         self.client = client
         self.equity = equity
         self.underlying = underlying
         self.timeout = timeout
         self.pause = pause
+        self.account = account
         self.answers: dict[str, dict[str, Any]] = {}
         self.notes: list[str] = []
         self.leftovers: list[str] = []
-        self._ids: list[str] = []  # every id that might be an order of the current check
+        self._start_check()
+
+    def _start_check(self) -> None:
+        self._sent: list[str] = []  # new orders that may exist, in the order sent
+        self._request_ids: list[str] = []  # ids of replaces, which may turn out to be orders
         self._bought: str | None = None  # the entry that buys a share
+        self._exits: set[str] = set()  # exits of that entry, once seen
+        self._exits_due = 0
 
     # --- Small helpers ---
 
+    def clean(self, message: str) -> str:
+        """Error texts can hold a URL with the account id."""
+        return message.replace(self.account, "ACCOUNT") if self.account else message
+
     def note(self, message: str) -> None:
-        self.notes.append(message)
-        print(f"    {message}")
+        self.notes.append(self.clean(message))
+        print(f"    {self.notes[-1]}")
+
+    def leftover(self, message: str) -> None:
+        self.leftovers.append(self.clean(message))
 
     def find(self, order_id: str) -> Any:
         try:
@@ -148,11 +164,14 @@ class Run:
             time.sleep(self.pause)
 
     def place(self, request: Any) -> str:
-        self._ids.append(request.order_id)  # before sending: a lost answer still gets cleaned up
+        self._sent.append(request.order_id)  # before sending: a lost answer still gets cleaned up
         send = self.client.place_multileg_order if hasattr(request, "legs") else self.client.place_order
         try:
             send(request)
         except APIError as exc:
+            if exc.status_code != 400:
+                raise
+            self._sent.remove(request.order_id)  # refused, so there is no order
             raise Skipped(f"order refused: {exc}") from exc
         return str(request.order_id)
 
@@ -168,7 +187,7 @@ class Run:
 
     def replace(self, order: Any, request_id: str, **change: Any) -> Any:
         """Send a replace with the order's own terms, except for ``change``."""
-        self._ids.append(request_id)  # Public's spec says that this becomes the new order's id
+        self._request_ids.append(request_id)  # Public's spec says that this becomes the new order's id
         terms = {
             "order_type": order.type, "quantity": order.quantity, "limit_price": order.limit_price,
             "stop_price": order.stop_price, "expiration": DAY, **change,
@@ -198,6 +217,7 @@ class Run:
             OptionChainRequest(instrument=instrument, expiration_date=str(window[0])))
         last = self.price(self.underlying)
         good = [q for q in chain.calls if q.ask and Decimal(str(q.ask)) > 1
+                and q.bid and Decimal(str(q.bid)) >= Decimal("0.50")
                 and (_strike(q.instrument.symbol) >= last) == (days[1] > 0)]
         good.sort(key=lambda q: abs(_strike(q.instrument.symbol) - last))
         if len(good) < 3:
@@ -206,7 +226,8 @@ class Run:
 
     # --- Checks on resting orders ---
 
-    def walk(self, name: str, request: Any, first: dict[str, Any], second: dict[str, Any]) -> None:
+    def walk(self, name: str, request: Any, first: dict[str, Any], second: dict[str, Any],
+             quantity: Decimal | None = None) -> None:
         """Replace a resting order twice, repeat a request, then cancel by the original id."""
         got = self.answers[name]
         order = self.rest(request)
@@ -243,30 +264,54 @@ class Run:
         self.replace(order, rid, **first)
         time.sleep(self.pause)
         got["same request again changes nothing"] = _has(self.find(str(working.order_id)), first)
-        got["same request id with other terms is refused"] = not self.accepted(order, rid, second)
+        code = self.refusal(order, rid, second)
+        got["same request id with other terms is refused"] = code is not None
+        if code is not None:
+            got["refusal code of a reused request id"] = code
 
-        accepted = self.accepted(working, str(uuid.uuid4()), second)
-        moved = self.wait(str(working.order_id), lambda o: _has(o, second)) if accepted else None
-        got["second replace of the same order works"] = accepted and _has(moved, second)
-        self.note(f"after the second replace: {_brief(moved)}")
+        working = self.again(name, "second replace of the same order works", working, second)
+        if quantity is not None and working is not None:
+            self.again(name, "quantity can be changed", working, {**second, "quantity": quantity})
 
         try:
             self.client.cancel_order(oid)
         except APIError as exc:
+            if exc.status_code != 400:
+                raise
             got["cancel by the original id works"] = False
             self.note(f"cancel refused: {exc}")
             return
         gone = self.wait(oid, lambda o: text(o.status) in DONE)
         got["cancel by the original id works"] = gone is not None and text(gone.status) == "CANCELLED"
 
-    def accepted(self, order: Any, request_id: str, change: dict[str, Any]) -> bool:
+    def again(self, name: str, question: str, order: Any, change: dict[str, Any]) -> Any:
+        """Replace the working order once more. Returns it on its new terms, or None."""
+        rid = str(uuid.uuid4())
+        moved = None
+        if self.refusal(order, rid, change) is None:
+            oid = str(order.order_id)
+            moved = self.wait(oid, lambda o: _has(o, change) or text(o.status) == "REPLACED")
+            if not _has(moved, change):  # Public made a new order, as its docs describe
+                moved = self.find(rid)
+        done = moved is not None and _has(moved, change) and text(moved.status) == "NEW"
+        self.answers[name][question] = done
+        self.note(f"{question}: {_brief(moved)}")
+        return moved if done else None
+
+    def refusal(self, order: Any, request_id: str, change: dict[str, Any]) -> Any:
+        """Send a replace. None when Public accepts it, or Public's code when it refuses.
+
+        Only HTTP 400 is a refusal. An outage or a rate limit says nothing about replaces, so it
+        stops the check and leaves the question without an answer."""
         try:
             self.replace(order, request_id, **change)
         except APIError as exc:
+            if exc.status_code != 400:
+                raise
             code = exc.response_data.get("code") if isinstance(exc.response_data, dict) else None
-            self.note(f"refused with HTTP {exc.status_code}, code {code}: {str(exc)[:160]}")
-            return False
-        return True
+            self.note(f"refused with code {code}: {str(exc)[:160]}")
+            return code or "none given"
+        return None
 
     def check_equity(self) -> None:
         low = (self.price(self.equity) / 2).quantize(CENT)
@@ -278,7 +323,7 @@ class Run:
         request = _buy(symbol, InstrumentType.OPTION, limit_price=Decimal("0.05"),
                        open_close_indicator=OpenCloseIndicator.OPEN)
         self.walk("option", request, {"limit_price": Decimal("0.10")},
-                  {"limit_price": Decimal("0.10"), "quantity": Decimal("2")})
+                  {"limit_price": Decimal("0.15")}, quantity=Decimal(2))
 
     def check_same_day(self) -> None:
         symbol = self.calls((0, 0))[0].instrument.symbol
@@ -290,14 +335,14 @@ class Run:
     def check_spread(self) -> None:
         near, _, far = self.calls()
         # Buying `near` and selling `far` must be worth clearly more than the $0.15 bid here.
-        if not far.bid or Decimal(str(near.ask)) - Decimal(str(far.bid)) < Decimal("0.40"):
+        if Decimal(str(near.bid)) - Decimal(str(far.ask)) < Decimal("0.30"):
             raise Skipped("the spread is too cheap to rest at $0.05")
         self.walk("spread", _legs(2, (near, OrderSide.BUY, 1), (far, OrderSide.SELL, 1)),
                   {"limit_price": Decimal("0.10")}, {"limit_price": Decimal("0.15")})
 
     def check_ratio(self) -> None:
         near, far, _ = self.calls()
-        if not near.bid or 2 * Decimal(str(far.ask)) - Decimal(str(near.bid)) < Decimal("0.40"):
+        if 2 * Decimal(str(far.bid)) - Decimal(str(near.ask)) < Decimal("0.30"):
             raise Skipped("the ratio spread is too cheap to rest at $0.05")
         self.walk("ratio", _legs(1, (near, OrderSide.SELL, 1), (far, OrderSide.BUY, 2)),
                   {"limit_price": Decimal("0.10")}, {"limit_price": Decimal("0.15")})
@@ -308,24 +353,31 @@ class Run:
         """Buy one share with exits attached; return the exits that Public created."""
         request = _buy(self.equity, order_type=OrderType.MARKET, **exits)
         self._bought = request.order_id
+        self._exits_due = EXPECTED[name]["exits found"]
         oid = self.place(request)
         entry = self.wait(oid, lambda o: text(o.status) in DONE)
         if entry is None or text(entry.status) != "FILLED":
             raise Skipped(f"the entry did not fill ({_brief(entry)}); is the market open?")
-        want = EXPECTED[name]["exits found"]
-        end = time.monotonic() + self.timeout
-        while len(found := self.open_exits(entry)) < want and time.monotonic() < end:
-            time.sleep(self.pause)
+        found = self.wait_for_exits(oid)
         self.answers[name]["exits found"] = len(found)
         return found
 
-    def open_exits(self, entry: Any) -> list[Any]:
-        bracket = getattr(entry, "bracket_id", None)
-        if not bracket:
-            return []
-        return [o for o in self.client.get_portfolio().orders
-                if getattr(o, "bracket_id", None) == bracket and o.order_id != entry.order_id
-                and text(o.status) not in DONE]
+    def open_exits(self, entry_id: str) -> list[Any]:
+        """The open exits of an entry. Public gives them the entry's order id as bracket id."""
+        found = [o for o in self.client.get_portfolio().orders
+                 if getattr(o, "bracket_id", None) == entry_id and o.order_id != entry_id
+                 and text(o.status) not in DONE]
+        self._exits.update(str(o.order_id) for o in found)
+        return found
+
+    def wait_for_exits(self, entry_id: str) -> list[Any]:
+        """The open exits, once as many as expected have been seen or time is up."""
+        end = time.monotonic() + self.timeout
+        while True:
+            found = self.open_exits(entry_id)
+            if len(self._exits) >= self._exits_due or time.monotonic() >= end:
+                return found
+            time.sleep(self.pause)
 
     def move(self, name: str, exit_: Any) -> None:
         """Try to move one exit by a cent, away from the market, and see what is left."""
@@ -338,8 +390,10 @@ class Run:
         field, step = ("stop_price", -CENT) if kind == "STOP" else ("limit_price", CENT)
         old = Decimal(str(getattr(exit_, field)))
         change = {field: old + step}
-        got[f"{kind}: move accepted"] = self.accepted(exit_, str(uuid.uuid4()), change)
-        if not got[f"{kind}: move accepted"]:
+        code = self.refusal(exit_, str(uuid.uuid4()), change)
+        got[f"{kind}: move accepted"] = code is None
+        if code is not None:
+            got[f"{kind}: refusal code"] = code
             got[f"{kind}: old price kept"] = _has(self.find(oid), {field: old})
             return
         after = self.wait(oid, lambda o: _has(o, change))
@@ -349,11 +403,7 @@ class Run:
         )
         self.note(f"{kind} exit after the move: {_brief(after)}")
         if name == "oto" and got[f"{kind}: keeps its id"]:
-            again = {field: old + 2 * step}
-            done = self.accepted(after, str(uuid.uuid4()), again)
-            got[f"{kind}: second move accepted"] = done and _has(
-                self.wait(oid, lambda o: _has(o, again)), again
-            )
+            self.again(name, f"{kind}: second move accepted", after, {field: old + 2 * step})
 
     def check_oto(self) -> None:
         stop = (self.price(self.equity) * Decimal("0.7")).quantize(CENT)
@@ -385,7 +435,7 @@ class Run:
         for name in names:
             print(f"\n{name}: {CHECKS[name]}")
             self.answers[name] = {}
-            self._ids, self._bought = [], None
+            self._start_check()
             before = self.held()
             try:
                 if name in ("equity", "oto", "bracket") and self.busy():
@@ -406,34 +456,54 @@ class Run:
                    for o in self.client.get_portfolio().orders)
 
     def clean_up(self, before: Decimal) -> None:
-        """Cancel this check's orders, sell the share it bought, and check that nothing is left."""
+        """Cancel this check's orders and sell the share it bought. List whatever is left."""
         try:
-            entry = self.close_order(self._bought) if self._bought else None
-            exits = self.open_exits(entry) if entry is not None else []
-            closed = [self.close_order(oid) for oid in
-                      [*self._ids, *(str(e.order_id) for e in exits)] if oid != self._bought]
-            if entry is None or not entry.filled_quantity:
-                return
-            # An exit may have sold the share, so sell only what the position really shows.
-            sold = sum((Decimal(str(o.filled_quantity or 0)) for o in closed if o is not None), Decimal(0))
-            owed = Decimal(str(entry.filled_quantity)) - sold
-            end = time.monotonic() + self.timeout
-            while (extra := self.held() - before) != owed and time.monotonic() < end:
-                time.sleep(self.pause)
-            if extra != owed:
-                self.leftovers.append(f"{self.equity} position changed by {number(extra)}, expected "
-                                      f"{number(owed)}: check it and sell what this run bought")
-            elif owed > 0 and not self.leftovers:
-                self.sell(owed)
+            for oid in [*self._sent, *self._request_ids]:
+                order = self.close_order(oid)
+                if order is None:
+                    if oid in self._sent:
+                        self.leftover(f"order {oid} was sent but never became visible")
+                elif oid != self._bought and _filled(order) > 0:
+                    self.leftover(f"order {oid} filled {number(_filled(order))} but was meant to rest: "
+                                  f"close {', '.join(_symbols(order))}")
+            entry = self.find(self._bought) if self._bought else None
+            if entry is not None and _filled(entry) > 0:
+                self.undo_purchase(entry, before)
         except BaseException as exc:
-            self.leftovers.append(f"clean-up stopped ({type(exc).__name__}: {exc}); check these "
-                                  f"orders and the {self.equity} position: {', '.join(self._ids)}")
+            self.leftover(f"clean-up stopped ({type(exc).__name__}: {exc}); check the {self.equity} "
+                          f"position and orders {', '.join(self._sent + sorted(self._exits))}")
             if not isinstance(exc, Exception):
                 raise
 
+    def undo_purchase(self, entry: Any, before: Decimal) -> None:
+        entry_id, bought = str(entry.order_id), _filled(entry)
+        held = f"{number(bought)} {self.equity} bought by this run may still be held"
+        self.wait_for_exits(entry_id)
+        if len(self._exits) < self._exits_due:
+            self.leftover(f"only {len(self._exits)} of {self._exits_due} exits of order {entry_id} "
+                          f"showed up, so nothing was sold: {held}, and an exit may still appear")
+            return
+        closed = [self.close_order(oid) for oid in sorted(self._exits)]
+        if any(o is None or text(o.status) not in DONE for o in closed):
+            self.leftover(f"an exit is not closed, so nothing was sold: {held}")
+            return
+        # An exit may have sold the share, and the position can lag. Sell only when both agree.
+        owed = bought - sum((_filled(o) for o in closed), Decimal(0))
+        end = time.monotonic() + self.timeout
+        while (extra := self.held() - before) != owed and time.monotonic() < end:
+            time.sleep(self.pause)
+        if extra != owed:
+            self.leftover(f"the {self.equity} position changed by {number(extra)}, expected "
+                          f"{number(owed)}, so nothing was sold: {held}")
+        elif owed > 0:
+            self.sell(owed)
+        for order in self.open_exits(entry_id):
+            self.leftover(f"exit {order.order_id} is still open ({_brief(order)})")
+
     def close_order(self, oid: str) -> Any:
         """Cancel the order if it is open, and return its final state (None: no such order)."""
-        order = self.find(oid)
+        # A new order can take a moment to show, also when its answer was lost.
+        order = self.wait(oid, lambda o: True) if oid in self._sent else self.find(oid)
         if order is None or text(order.status) in DONE:
             return order
         try:
@@ -442,7 +512,7 @@ class Run:
             self.note(f"cancel of {oid}: {exc}")
         order = self.wait(oid, lambda o: text(o.status) in DONE)
         if order is None or text(order.status) not in DONE:
-            self.leftovers.append(f"order {oid} is still open ({_brief(order)})")
+            self.leftover(f"order {oid} is still open ({_brief(order)})")
         return order
 
     def sell(self, quantity: Decimal) -> None:
@@ -454,7 +524,7 @@ class Run:
         self.client.place_order(request)
         sold = self.wait(request.order_id, lambda o: text(o.status) in DONE)
         if sold is None or text(sold.status) != OrderStatus.FILLED.value:
-            self.leftovers.append(
+            self.leftover(
                 f"{number(quantity)} {self.equity} not sold: order {request.order_id}, {_brief(sold)}")
         else:
             self.note(f"sold the {number(quantity)} {self.equity} that this check bought")
@@ -480,6 +550,14 @@ class Run:
         for line in self.leftovers:
             print(f"  CLEAN UP BY HAND: {line}")
         return good
+
+
+def _filled(order: Any) -> Decimal:
+    return Decimal(str(order.filled_quantity or 0))
+
+
+def _symbols(order: Any) -> list[str]:
+    return [str(part.instrument.symbol) for part in (order.legs or [order])]
 
 
 def _strike(symbol: str) -> Decimal:
@@ -570,7 +648,7 @@ def main(argv: list[str] | None = None) -> int:
         config=PublicApiClientConfiguration(default_account_number=account, base_url=base_url),
     )
     raw: list[dict[str, Any]] = []
-    run = Run(client, equity=args.equity, underlying=args.underlying)
+    run = Run(client, equity=args.equity, underlying=args.underlying, account=account)
     try:
         if account not in [a.account_id for a in client.get_accounts().accounts]:
             print("This key cannot see STAGING_ACCOUNT_ID. Nothing was sent.")
@@ -580,9 +658,9 @@ def main(argv: list[str] | None = None) -> int:
             run.run(args.only)
         finally:
             good = run.report()
-            Path(args.out).write_text(json.dumps({
+            Path(args.out).write_text(run.clean(json.dumps({
                 "answers": run.answers, "notes": run.notes, "leftovers": run.leftovers, "raw": raw,
-            }, indent=2, default=str))
+            }, indent=2, default=str)))
             print(f"\nWrote {args.out}")
     finally:
         client.close()

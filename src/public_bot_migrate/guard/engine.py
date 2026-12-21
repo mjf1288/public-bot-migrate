@@ -585,8 +585,6 @@ class ExecutionGuard:
         used_before = translated.order_id in self._recent_live_ids
         confirmed_before = self._confirmed_live_ids.get(translated.order_id, False)
         submit_started = _wall_now()
-        if _is_bracket_entry(translated):
-            self._replaces.entries.add(translated.order_id)
         try:
             resp = self._place(translated, account_id=account_id)
         except Exception as exc:
@@ -1288,7 +1286,10 @@ class ExecutionGuard:
             if found is not None:
                 self._remember_live_id(new_id, confirmed=True)
                 self._require_not_dead(existing_order_id, new_id, found, None)
-                return resp, new_id, self._overfill_warning(existing_order_id, new_id, kwargs)
+                extra = self._overfill_warning(existing_order_id, new_id, kwargs)
+                if answered == existing_order_id:
+                    extra += self._both_open_warning(existing_order_id, new_id, kwargs)
+                return resp, new_id, extra
             reason = (
                 f"reading it failed ({type(read_error).__name__}: {read_error})"
                 if read_error is not None
@@ -1318,7 +1319,8 @@ class ExecutionGuard:
                 and _has_terms(original, translated, today)
             )
             found, read_error = (None, None) if changed else self._read_once(new_id, kwargs)
-            if changed or found is not None or time.monotonic() >= deadline:
+            final = refused and (status == "FILLED" or status in _DEAD_STATUSES)
+            if changed or found is not None or final or time.monotonic() >= deadline:
                 break
             self._sleep(_POLL_S)
         if changed:
@@ -1425,6 +1427,22 @@ class ExecutionGuard:
         warning = (
             f"Order {original_id} filled {_filled(original)} before it was replaced by {new_id}. "
             f"Check the quantity of order {new_id}: together they may fill more than you wanted."
+        )
+        _safe_warn(warning, stacklevel=6)
+        return (warning,)
+
+    def _both_open_warning(
+        self, original_id: str, new_id: str, kwargs: dict[str, Any]
+    ) -> tuple[str, ...]:
+        """A warning when Public named the original in its answer, and shows it open next to a
+        new order."""
+        original, _ = self._read_once(original_id, kwargs)
+        status = _status_str(getattr(original, "status", "")) or "UNKNOWN"
+        if status in ("REPLACED", "FILLED") or status in _DEAD_STATUSES:
+            return ()
+        warning = (
+            f"Public made order {new_id} for the replace of order {original_id}, which still reads "
+            f"{status}. Both may be working: read both before acting."
         )
         _safe_warn(warning, stacklevel=6)
         return (warning,)
@@ -1781,6 +1799,8 @@ class ExecutionGuard:
 
     def _place(self, translated: TranslatedOrder, *, account_id: str | None) -> Any:
         kwargs = {"account_id": account_id} if account_id else {}
+        entries = self._replaces.entries
+        (entries.add if _is_bracket_entry(translated) else entries.discard)(translated.order_id)
         if translated.is_multileg:
             return self.sdk.place_multileg_order(translated.order_request, **kwargs)
         return self.sdk.place_order(translated.order_request, **kwargs)

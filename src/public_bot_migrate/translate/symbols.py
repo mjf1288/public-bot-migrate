@@ -143,14 +143,16 @@ def expires_on(symbols: Iterable[Any], day: dt.date) -> bool:
 
 def is_day_order(expiration: Any, symbols: Iterable[Any], day: dt.date) -> bool:
     """True when an order that is sent or replaced on ``day`` ends with that day. Public reports
-    a DAY order in an option that expires the same day as GTD, ending that afternoon."""
+    a DAY order in an option that expires the same day as GTD, ending that afternoon (15:31, 16:01
+    or 16:16 in New York, by symbol). An earlier time was asked for, so it is not a DAY order."""
     tif = getattr(expiration, "time_in_force", None)
     tif = str(getattr(tif, "value", tif))
     until = getattr(expiration, "expiration_time", None)
     if tif != "GTD" or until is None:
         return tif == "DAY"
     until = until if until.tzinfo else until.replace(tzinfo=dt.timezone.utc)
-    return until.astimezone(_NEW_YORK).date() == day and expires_on(symbols, day)
+    local = until.astimezone(_NEW_YORK)
+    return local.date() == day and local.time() >= dt.time(15, 30) and expires_on(symbols, day)
 
 
 def reported_expiration(expiration: Any, symbols: Iterable[Any], at: dt.datetime) -> Any:

@@ -13,6 +13,7 @@ from zoneinfo import ZoneInfo
 
 import pytest
 from public_api_sdk import OpenCloseIndicator, OrderSide
+from public_api_sdk.exceptions import ValidationError as ApiValidationError
 from public_api_sdk.models.order import OrderClass, OrderV2, StopLoss
 from schwab.orders.options import (
     bull_put_vertical_open,
@@ -164,15 +165,55 @@ def test_same_day_bracket_exit_can_be_moved_with_a_day_order(live: bool) -> None
     assert (res.order_id, res.replace_mode, res.warnings) == (exit_.order_id, "atomic", ())
 
 
-def test_new_bracket_entry_is_never_replaced_even_before_its_bracket_id_shows() -> None:
+def test_same_day_order_with_an_earlier_end_keeps_it() -> None:
+    early = {"timeInForce": "GTD", "expirationTime": "2026-12-07T16:00:00Z"}  # 11:00 in New York
+    order = _same_day(expiration=early)
+    assert not _has_terms(order, _day_buy(), EXPIRY)
+    back = order_to_schwab_order(order)
+    assert back["duration"] == "GOOD_TILL_CANCEL" and back["cancelTime"].startswith("2026-12-07T16:00")
+
+
+@pytest.mark.parametrize("end", ["20:31", "21:01", "21:16"])
+def test_every_recorded_same_day_end_counts_as_day(end: str) -> None:
+    order = _same_day(expiration={"timeInForce": "GTD", "expirationTime": f"2026-12-07T{end}:00Z"})
+    assert _has_terms(order, _day_buy(), EXPIRY)
+
+
+def _with_stop(plain: Any, **changes: Any) -> Any:
+    entry = plain.order_request.model_copy(update={
+        "order_class": OrderClass.OTO, "stop_loss": StopLoss(stop_price=Decimal("0.50")), **changes,
+    })
+    return dataclasses.replace(plain, order_request=entry)
+
+
+@pytest.mark.parametrize("placed_by", ["submit", "replace"])
+def test_new_bracket_entry_is_never_replaced_even_before_its_bracket_id_shows(placed_by: str) -> None:
     sdk = MockPublicSdkClient()
     guard = ExecutionGuard(sdk, GuardConfig(live=True, zero_dte_cutoff_et=None))
-    plain = _day_buy("SPY   270115C00700000")
-    entry = plain.order_request.model_copy(update={
-        "order_class": OrderClass.OTO, "stop_loss": StopLoss(stop_price=Decimal("0.50")),
-    })
-    oid = guard.submit_translated(dataclasses.replace(plain, order_request=entry)).order_id
+    symbol = "SPY   270115C00700000"
+    if placed_by == "submit":
+        oid = guard.submit_translated(_with_stop(_day_buy(symbol))).order_id
+    else:
+        first = guard.submit_translated(_day_buy(symbol)).order_id
+        oid = guard.replace_translated(first, _with_stop(_day_buy(symbol))).order_id
+    cancelled = list(sdk.cancelled_order_ids)
     sdk._orders_by_id[oid].bracket_id = None
     with pytest.raises(GuardRejectedError, match="entry of a bracket"):
-        guard.replace_translated(oid, _day_buy("SPY   270115C00700000"))
-    assert sdk.cancelled_order_ids == [] and sdk.replace_requests == []
+        guard.replace_translated(oid, _day_buy(symbol))
+    assert sdk.cancelled_order_ids == cancelled and sdk.replace_requests == []
+
+
+def test_plain_order_under_the_id_of_a_refused_bracket_can_be_replaced() -> None:
+    sdk = MockPublicSdkClient()
+    guard = ExecutionGuard(sdk, GuardConfig(live=True, zero_dte_cutoff_et=None))
+    plain, place = _day_buy("SPY   270115C00700000"), sdk.place_order
+
+    def refuse(*_: Any, **__: Any) -> Any:
+        raise ApiValidationError("no brackets", 400, {})
+
+    sdk.place_order = refuse  # type: ignore[method-assign]
+    with pytest.raises(ApiValidationError):
+        guard.submit_translated(_with_stop(plain))
+    sdk.place_order = place  # type: ignore[method-assign]
+    oid = guard.submit_translated(plain).order_id
+    assert guard.replace_translated(oid, _day_buy("SPY   270115C00700000")).submitted
