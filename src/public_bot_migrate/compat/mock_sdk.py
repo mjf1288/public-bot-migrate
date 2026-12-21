@@ -104,8 +104,9 @@ class MockPublicSdkClient:
 
     It follows Public where a bot or the guard could tell the difference: equity orders
     report open/close (OPEN for a buy, CLOSE for a sell), a cancel of a finished order
-    changes nothing, an unknown id raises NotFoundError, and cancel-and-replace applies
-    the new expiration and stop price and refuses an order that is no longer working.
+    changes nothing, an unknown id raises NotFoundError, and cancel-and-replace ends the
+    original as REPLACED, creates the replacement under the request's request_id with the new
+    expiration and stop price, and refuses an order that is no longer working.
     It has read methods only beyond place, cancel and replace. Its parameter names are the
     SDK's, and its responses are the SDK's models (orders: objects with every OrderV2
     field), so code written against publicdotcom-py runs on it unchanged.
@@ -529,10 +530,17 @@ class MockPublicSdkClient:
             order.closed_at = order.last_modified = _now()
 
     def cancel_and_replace_order(self, request: Any, account_id: str | None = None) -> Any:
-        """Mirror Public's atomic replace: same order id, new type, quantity, prices and
-        expiration. Only a NEW or PARTIALLY_FILLED order can be replaced."""
+        """Mirror Public's atomic replace: the original ends as REPLACED and a new order with
+        the new type, quantity, prices and expiration is created under the request's
+        ``request_id`` (Public: "Id of the new order"), keeping legs, side and any bracket
+        link. Only a NEW or PARTIALLY_FILLED order can be replaced. Re-sending a request
+        whose request_id already names the replacement is idempotent, as at Public."""
         self._account(account_id)
         self.replace_requests.append(request)  # counted: the request reaches Public
+        new_id = str(request.request_id)
+        done = self._orders_by_id.get(new_id)
+        if done is not None and getattr(done, "replaces", None) == request.order_id:
+            return SimpleNamespace(order_id=new_id)
         order = self._orders_by_id.get(request.order_id)
         if order is None:
             raise NotFoundError(f"Order {request.order_id} not found", status_code=404)
@@ -543,15 +551,32 @@ class MockPublicSdkClient:
                 400,
                 {"message": f"Order is {status} and cannot be replaced"},
             )
-        order.type = request.order_type
+        if new_id in self._orders_by_id:
+            raise ApiValidationError(
+                f"requestId {new_id} is already an order id",
+                400,
+                {"message": "requestId must be a new, globally unique order id"},
+            )
+        now = _now()
+        replacement = SimpleNamespace(**vars(order))
+        replacement.order_id = new_id
+        replacement.replaces = request.order_id
+        replacement.type = request.order_type
         if request.quantity is not None:
-            order.quantity = request.quantity
-        order.limit_price = request.limit_price
-        order.stop_price = getattr(request, "stop_price", None)
+            replacement.quantity = request.quantity
+        replacement.limit_price = request.limit_price
+        replacement.stop_price = getattr(request, "stop_price", None)
         if getattr(request, "expiration", None) is not None:
-            order.expiration = request.expiration
-        order.replaced_at = order.last_modified = _now()
-        return SimpleNamespace(order_id=request.order_id)
+            replacement.expiration = request.expiration
+        replacement.status = OrderStatus.NEW
+        replacement.filled_quantity = Decimal("0")
+        replacement.trades = []
+        replacement.created_at = replacement.last_modified = now
+        replacement.replaced_at = replacement.closed_at = None
+        order.status = OrderStatus.REPLACED
+        order.replaced_at = order.closed_at = order.last_modified = now
+        self._orders_by_id[new_id] = replacement
+        return SimpleNamespace(order_id=new_id)
 
     @property
     def broker_write_count(self) -> int:

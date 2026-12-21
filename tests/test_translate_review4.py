@@ -497,20 +497,44 @@ def test_mock_replace_applies_expiration_and_stop_and_refuses_finished_orders() 
     oid = _seed(sdk, order_type=OrderType.STOP_LIMIT, stop_price=Decimal("239.00"))
     till = (dt.datetime.now(dt.timezone.utc) + dt.timedelta(days=5)).replace(microsecond=0)
     gtd = OrderExpirationRequest(time_in_force=TimeInForce.GTD, expiration_time=till)
-    sdk.cancel_and_replace_order(_replace_request(oid, expiration=gtd))
-    order = sdk.get_order(oid)
+    first = _replace_request(oid, expiration=gtd)
+    sdk.cancel_and_replace_order(first)
+    # Public: the replacement is a new order under requestId; the original ends REPLACED.
+    assert sdk.get_order(oid).status is OrderStatus.REPLACED
+    assert sdk.get_order(oid).stop_price == Decimal("239.00")
+    order = sdk.get_order(first.request_id)
+    assert order.status is OrderStatus.NEW
     assert order.expiration.expiration_time == till and order.stop_price is None
     assert order.limit_price == Decimal("241.00") and order.type is OrderType.LIMIT
+    # An order already REPLACED cannot be replaced again: replace the new id instead.
+    with pytest.raises(APIError) as caught:
+        sdk.cancel_and_replace_order(_replace_request(oid, limit_price=Decimal("1.00")))
+    assert caught.value.status_code == 400
+    # Re-sending the same request (same requestId) is idempotent; a requestId that is already
+    # another order is refused.
+    assert sdk.cancel_and_replace_order(first).order_id == first.request_id
+    assert sdk.get_order(first.request_id).limit_price == Decimal("241.00")
+    other = _seed(sdk)
+    with pytest.raises(APIError) as caught:
+        sdk.cancel_and_replace_order(_replace_request(first.request_id, request_id=other))
+    assert caught.value.status_code == 400
+    assert sdk.get_order(first.request_id).status is OrderStatus.NEW
 
-    sdk.get_order(oid).status = OrderStatus.PARTIALLY_FILLED
-    sdk.cancel_and_replace_order(_replace_request(oid, limit_price=Decimal("242.00")))
+    sdk.get_order(first.request_id).status = OrderStatus.PARTIALLY_FILLED
+    second = _replace_request(first.request_id, limit_price=Decimal("242.00"))
+    sdk.cancel_and_replace_order(second)
+    current = second.request_id
+    assert sdk.get_order(first.request_id).status is OrderStatus.REPLACED
     for status in (OrderStatus.FILLED, OrderStatus.CANCELLED, OrderStatus.PENDING_REPLACE):
-        sdk.get_order(oid).status = status
+        sdk.get_order(current).status = status
+        refused = _replace_request(current, limit_price=Decimal("1.00"))
         with pytest.raises(APIError) as caught:
-            sdk.cancel_and_replace_order(_replace_request(oid, limit_price=Decimal("1.00")))
+            sdk.cancel_and_replace_order(refused)
         assert caught.value.status_code == 400
-        assert sdk.get_order(oid).limit_price == Decimal("242.00")
-    assert sdk.broker_write_count == 1 + 2 + 3  # every request counts, refused or not
+        assert sdk.get_order(current).limit_price == Decimal("242.00")
+        with pytest.raises(NotFoundError):
+            sdk.get_order(refused.request_id)  # nothing was created
+    assert sdk.broker_write_count == 2 + 5 + 3  # 2 placed, 5 replace requests, 3 refused in the loop
 
 
 def test_live_atomic_replace_with_a_new_cancel_time_reads_back_the_new_expiry() -> None:
@@ -521,9 +545,11 @@ def test_live_atomic_replace_with_a_new_cancel_time_reads_back_the_new_expiry() 
     till = (dt.datetime.now(dt.timezone.utc) + dt.timedelta(days=5)).replace(microsecond=0)
     spec = option_buy_to_open_limit(FAR_CALL, 1, "1.05").set_duration(Duration.GOOD_TILL_CANCEL).build()
     spec["cancelTime"] = till.isoformat()
-    c.replace_order(ACCT, oid, spec)
+    new_id = Utils.extract_order_id(c.replace_order(ACCT, oid, spec))
     assert c._last_guard_result.replace_mode == "atomic"
-    back = c.get_order(oid, ACCT).json()
+    assert new_id and new_id != oid
+    assert c.get_order(oid, ACCT).json()["status"] == "REPLACED"
+    back = c.get_order(new_id, ACCT).json()
     assert (back["duration"], dt.datetime.fromisoformat(back["cancelTime"]), back["price"]) == (
         "GOOD_TILL_CANCEL", till, 1.05
     )

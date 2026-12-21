@@ -55,12 +55,18 @@ class GuardRejectedError(MigrationError):
 
 
 class ReplaceIncompleteError(MigrationError):
-    """A replace stopped after the cancel of the original order was sent to the broker.
+    """A replace stopped after the cancel (or atomic cancel-and-replace) of the original
+    order was sent to the broker.
 
     Unlike GuardRejectedError (which always means nothing was sent), the broker has
     received a cancel. The replacement was not placed, failed, or may or may not have
     reached the broker. ``reason`` says what is known. The bot must read the original
     (and, when ``replacement_order_id`` is set, the replacement) before acting.
+
+    What to do next depends on the original. If it is cancelled (a cancel-then-place),
+    submitting the same replacement again under the same order_id is safe. If it is still
+    NEW, never submit the replacement as a new order, because both could fill: replace the
+    original again with a fresh order_id.
     """
 
     def __init__(
@@ -74,12 +80,11 @@ class ReplaceIncompleteError(MigrationError):
         self.original_order_id = original_order_id
         self.reason = reason
         self.cause = cause
-        # The order_id the replacement was (or would have been) placed under. Re-sending a
-        # request with this id is safe: Public treats a reused order_id as the same order.
+        # The order_id to look the replacement up under. None when it was never sent.
         self.replacement_order_id = replacement_order_id
         super().__init__(
-            f"Replace of order {original_order_id} stopped after the cancel was sent to the "
-            f"broker: {reason}"
+            f"Replace of order {original_order_id} did not finish after a request was sent to "
+            f"the broker: {reason}"
         )
 
     def __reduce__(self) -> tuple[Any, ...]:

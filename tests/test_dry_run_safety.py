@@ -92,7 +92,9 @@ def test_dry_run_cancel_leaves_real_order_alone_but_reads_back_cancelled(tmp_pat
     assert _audit(tmp_path)[-1]["action"] == "dry_run_cancel_blocked"
 
 
-def test_dry_run_price_replace_of_real_order_keeps_id_like_live(tmp_path: Path) -> None:
+def test_dry_run_price_replace_of_real_order_gets_new_id_like_live(tmp_path: Path) -> None:
+    """Public's atomic replace ends the original as REPLACED and creates the replacement under
+    a new id (the request's requestId); dry-run must show the same, in the view only."""
     sdk = MockPublicSdkClient()
     _seed_real_order(sdk)
     c = _client(sdk, live=False, tmp_path=tmp_path)
@@ -101,8 +103,13 @@ def test_dry_run_price_replace_of_real_order_keeps_id_like_live(tmp_path: Path) 
 
     assert sdk.broker_write_count == 0
     assert sdk.get_order(REAL_ID).limit_price == Decimal("-0.25")
-    assert Utils.extract_order_id(resp) == REAL_ID
-    view = c.get_order(REAL_ID, ACCT).json()
+    assert sdk.get_order(REAL_ID).status == OrderStatus.NEW
+    new_id = Utils.extract_order_id(resp)
+    assert new_id and new_id != REAL_ID
+    assert c._last_guard_result.order_id == new_id
+    old = c.get_order(REAL_ID, ACCT).json()
+    assert (old["status"], old["replacedBy"], old["dryRun"]) == ("REPLACED", new_id, True)
+    view = c.get_order(new_id, ACCT).json()
     assert (view["status"], view["orderType"], view["price"], view["dryRun"]) == (
         "WORKING", "NET_CREDIT", 0.2, True
     )
@@ -134,19 +141,25 @@ def test_dry_run_order_lifecycle_matches_live_ids() -> None:
     oid = _place(c, _spread(qty=2))
     assert c.get_order(oid, ACCT).json()["status"] == "WORKING"
 
-    # Price-only replace: same id, new price (Public's atomic replace).
-    assert Utils.extract_order_id(c.replace_order(ACCT, oid, _spread(credit="0.30", qty=2))) == oid
-    assert c.get_order(oid, ACCT).json()["price"] == 0.3
+    # Price-only replace: Public's atomic replace, so a new id with the new price and the
+    # original reads REPLACED.
+    priced = Utils.extract_order_id(c.replace_order(ACCT, oid, _spread(credit="0.30", qty=2)))
+    assert priced and priced != oid
+    assert c.get_order(priced, ACCT).json()["price"] == 0.3
+    assert c.get_order(oid, ACCT).json()["status"] == "REPLACED"
 
-    # Strike change: cancel-then-place, so a new id and the old one reads CANCELED.
-    new_id = Utils.extract_order_id(c.replace_order(ACCT, oid, _spread(short="714", qty=2)))
-    assert new_id and new_id != oid
-    assert c.get_order(oid, ACCT).json()["status"] == "CANCELED"
+    # Strike change of the live order (the replacement): cancel-then-place, so another new id
+    # and the one it replaced reads CANCELED.
+    new_id = Utils.extract_order_id(c.replace_order(ACCT, priced, _spread(short="714", qty=2)))
+    assert new_id and new_id not in (oid, priced)
+    assert c.get_order(priced, ACCT).json()["status"] == "CANCELED"
 
     c.cancel_order(new_id, ACCT)
     assert c.get_order(new_id, ACCT).json()["status"] == "CANCELED"
     canceled = c.get_orders_for_account(ACCT, status=SchwabClient.Order.Status.CANCELED).json()
-    assert sorted(o["orderId"] for o in canceled) == sorted([oid, new_id])
+    assert sorted(o["orderId"] for o in canceled) == sorted([priced, new_id])
+    replaced = c.get_orders_for_account(ACCT, status=SchwabClient.Order.Status.REPLACED).json()
+    assert [o["orderId"] for o in replaced] == [oid]
     assert c.get_orders_for_account(ACCT, status="WORKING").json() == []
     assert sdk.broker_write_count == 0
 
@@ -211,17 +224,22 @@ def test_get_orders_for_account_returns_real_orders_from_a_list() -> None:
 # --- Live replace ---
 
 
-def test_live_price_only_replace_is_atomic_and_keeps_order_id(tmp_path: Path) -> None:
+def test_live_price_only_replace_is_atomic_and_gets_the_new_order_id(tmp_path: Path) -> None:
     sdk = MockPublicSdkClient()
     c = _client(sdk, live=True, tmp_path=tmp_path)
     oid = _place(c, _spread())
 
     resp = c.replace_order(ACCT, oid, _spread(credit="0.20"))
 
-    assert Utils.extract_order_id(resp) == oid
+    new_id = Utils.extract_order_id(resp)
+    assert new_id and new_id != oid
+    assert c._last_guard_result.order_id == new_id
     assert sdk.cancelled_order_ids == []
+    assert (sdk.replace_requests[0].order_id, sdk.replace_requests[0].request_id) == (oid, new_id)
     assert sdk.replace_requests[0].limit_price == Decimal("-0.20")
-    assert sdk.get_order(oid).limit_price == Decimal("-0.20")
+    assert sdk.get_order(new_id).limit_price == Decimal("-0.20")
+    assert sdk.get_order(oid).status == OrderStatus.REPLACED
+    assert sdk.get_order(oid).limit_price == Decimal("-0.25")
     record = _audit(tmp_path)[-1]
     assert (record["action"], record["mode"], record["replaces"]) == ("live_replace_submitted", "atomic", oid)
 

@@ -45,7 +45,7 @@ At minimum:
 
 ## 3. Compatibility surface (optional)
 
-Add a drop-in shim (`compat/<broker>_client.py`) only if the broker's Python library is request/response-shaped enough to imitate. Route every write through `ExecutionGuard` (`submit_translated`, `cancel_order`, `replace_translated`), never straight to the SDK, and read orders through `guard.get_order`, which serves the dry-run view of an order when there is one. That keeps dry-run consistent with live (same replace decisions, same order IDs). `verify` also blocks any write that bypasses the guard, but a shim that bypasses it would fail verification rather than work.
+Add a drop-in shim (`compat/<broker>_client.py`) only if the broker's Python library is request/response-shaped enough to imitate. Route every write through `ExecutionGuard` (`submit_translated`, `cancel_order`, `replace_translated`), never straight to the SDK, and read orders through `guard.get_order`, which serves the dry-run view of an order when there is one. That keeps dry-run consistent with live (same replace decisions, same order IDs: a replacement is always a new order under its own fresh `order_id`, and the original ends `REPLACED` or `CANCELLED`). `verify` also blocks any write that bypasses the guard, but a shim that bypasses it would fail verification rather than work.
 
 | Broker | Expected surface | Notes to check against the broker's own docs |
 |---|---|---|

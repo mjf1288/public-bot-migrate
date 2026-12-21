@@ -707,6 +707,10 @@ def test_dry_run_option_view_reports_no_session() -> None:
     assert g.get_order(g.submit_native_order(*_single()).order_id).equity_market_session is None
 
 
+def _enum_str(value: Any) -> str:
+    return str(getattr(value, "value", value))
+
+
 def _exit_leg(sdk: MockPublicSdkClient, *, open_close: Any, session: Any = "REGULAR") -> str:
     """A bracket's stop exit leg, read back with the open/close and session Public reports."""
     order, _ = _equity(None, side=OrderSide.SELL, order_type=OrderType.STOP, qty="10", stop="230.00")
@@ -727,11 +731,14 @@ def test_bracket_exit_leg_session_check_knows_both_vocabularies(live: bool) -> N
     sdk = MockPublicSdkClient()
     regular = _exit_leg(sdk, open_close=OpenCloseIndicator.CLOSE, session=OrderMarketSession.REGULAR)
     g = _guard(sdk, live=live)
-    assert g.replace_native_order(
-        regular, *_exit_replacement(session=EquityMarketSession.CORE)
-    ).replace_mode == "atomic"
+    first = g.replace_native_order(regular, *_exit_replacement(session=EquityMarketSession.CORE))
+    assert first.replace_mode == "atomic" and first.order_id != regular
+    # The atomic replace ended the original REPLACED; the next re-price targets the new id.
+    assert _enum_str(g.get_order(regular).status) == "REPLACED"
     with pytest.raises(GuardRejectedError, match="market session"):
-        g.replace_native_order(regular, *_exit_replacement(session=EquityMarketSession.TWENTY_FOUR_HOURS))
+        g.replace_native_order(
+            first.order_id, *_exit_replacement(session=EquityMarketSession.TWENTY_FOUR_HOURS)
+        )
     all_day = _exit_leg(sdk, open_close=OpenCloseIndicator.CLOSE, session="TWENTY_FOUR_HOURS")
     assert g.replace_native_order(
         all_day, *_exit_replacement(session=EquityMarketSession.TWENTY_FOUR_HOURS)
@@ -749,9 +756,14 @@ def test_bracket_exit_leg_price_change_matches_equity_open_close_like_public(
 ) -> None:
     sdk = MockPublicSdkClient()
     oid = _exit_leg(sdk, open_close=reported)
-    res = _guard(sdk, live=live).replace_native_order(oid, *_exit_replacement(open_close=requested))
-    assert res.replace_mode == "atomic" and res.order_id == oid
+    g = _guard(sdk, live=live)
+    new, pre = _exit_replacement(open_close=requested)
+    res = g.replace_native_order(oid, new, pre)
+    # Public's atomic replace gives the replacement a new id (the request's requestId).
+    assert res.replace_mode == "atomic" and res.order_id == new.order_id != oid
     assert sdk.cancelled_order_ids == []
+    assert _enum_str(g.get_order(oid).status) == "REPLACED"
+    assert g.get_order(res.order_id).bracket_id == "22222222-2222-4222-8222-222222222222"
 
 
 @pytest.mark.parametrize("live", [False, True])
@@ -776,13 +788,19 @@ def test_path_a_exit_leg_replace_against_public_shaped_order_is_atomic(live: boo
         sdk, default_account_id=ACCT,
         guard_config=GuardConfig(live=live, zero_dte_cutoff_et=None, replace_cancel_timeout_s=0.0),
     )
-    c.replace_order(ACCT, oid, equity_sell_market("AAPL", 10).set_order_type(
+    resp = c.replace_order(ACCT, oid, equity_sell_market("AAPL", 10).set_order_type(
         SchwabOrderType.STOP).set_stop_price("232.00"))
     assert c._last_guard_result.replace_mode == "atomic"
-    back = c.get_order(oid, ACCT).json()
+    new_id = Utils.extract_order_id(resp)
+    assert new_id != oid and c._last_guard_result.order_id == new_id
+    assert c.get_order(oid, ACCT).json()["status"] == "REPLACED"
+    back = c.get_order(new_id, ACCT).json()
     back["stopPrice"] = 233.0
-    c.replace_order(ACCT, oid, back)  # the read-back spec, re-priced
+    resp2 = c.replace_order(ACCT, new_id, back)  # the read-back spec, re-priced
     assert c._last_guard_result.replace_mode == "atomic"
+    newer_id = Utils.extract_order_id(resp2)
+    assert newer_id not in (oid, new_id)
+    assert c.get_order(new_id, ACCT).json()["status"] == "REPLACED"
 
 
 # --- engine 9: dry-run cancel of an id Public does not have ---
@@ -882,9 +900,11 @@ def test_non_utc_clock_and_real_orders_list_together() -> None:
     )
     oid = g.submit_native_order(*_single(limit="1.20")).order_id
     res = g.replace_native_order(real.order_id, *_single(limit="1.05"))
-    assert res.replace_mode == "atomic"
+    assert res.replace_mode == "atomic" and res.order_id != real.order_id
 
-    assert set(g.simulated_order_ids()) == {oid, real.order_id}
+    # The dry-run shadow of the real order (now REPLACED) and its replacement, under the new
+    # id, both list with the order placed under the non-UTC clock.
+    assert set(g.simulated_order_ids()) == {oid, real.order_id, res.order_id}
     assert all(s.created_at.tzinfo is not None for s in g.simulated_orders.values())
     assert g.now() == dt.datetime(2026, 12, 17, 15, 0, tzinfo=UTC) and g.now().tzinfo is UTC
 
