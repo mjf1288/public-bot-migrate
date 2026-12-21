@@ -76,6 +76,7 @@ PUBLIC_LIVE=1 public-bot-migrate run examples/0dte_credit_spread/after_shim.py
   - `tda_legacy/` — legacy `tda-api` `SPY_121726C720` symbol migration
 - `agents/` — agent migration contract (`AGENTS.md`), Claude Code skill, MCP verification guide, and copy-paste prompts; the Claude Code subagent is `.claude/agents/schwab-migrator.md` at the repo root
 - `MIGRATION_MAP.md` — full method/field/enum mapping and v1 gaps
+- `docs/staging-test-plan.md` — what is confirmed on Public's staging about replaced orders, and a script to check the rest
 - `docs/adding-a-broker.md` — how to add TastyTrade, Alpaca, Tradier or IBKR on top of `OrderIntent`
 - `docs/launch-playbook.md` — distribution & white-glove migration outreach playbook
 
