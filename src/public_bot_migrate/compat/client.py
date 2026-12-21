@@ -415,9 +415,10 @@ class SchwabCompatClient:
     ) -> CompatResponse:
         """Replace an open order. See ExecutionGuard.replace_translated for the live behaviour.
 
-        The replacement is a new order (as at Schwab): the Location header carries its id,
-        so Utils.extract_order_id(resp) returns the new id. The original reads back REPLACED
-        (atomic) or CANCELED (cancel-then-place) and cannot be replaced again.
+        The Location header carries the id of the order that is working now, so keep using
+        Utils.extract_order_id(resp) after every replace. Unlike at Schwab, that can be the
+        same id: an atomic replace normally keeps the order's id. A cancel-then-place gives
+        a new id, and the original reads back CANCELED and cannot be replaced again.
         """
         acct = self._resolve_account_id(account_hash)
         translated = translate_schwab_order(order_spec)

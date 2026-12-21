@@ -1,6 +1,6 @@
 # Alpaca (Trading API, options incl. multi-leg `mleg`) -> Public migration reference
 
-> **Public side:** the Public columns here are summaries. Where they disagree with `public-target.md` (the kit's own, code-checked description of Public, the SDK and the guard), `public-target.md` wins. Settled facts: every replace creates a new order under the bot-chosen id (the original ends REPLACED); single-leg equity/option entries can carry BRACKET/OTO/OCO exits (take-profit limit, stop-loss stop or stop-limit); multi-leg orders cannot carry exits; trailing stops are not available through the kit. GTC becomes GTD: the kit uses 60 days out, or the option's expiration day if sooner, and Public's cap is 90 days. Bracket exits inherit the entry's time in force and expiration. Refuse a pre-market-only or post-market-only session; don't widen it to EXTENDED.
+> **Public side:** the Public columns here are summaries. Where they disagree with `public-target.md` (the kit's own, code-checked description of Public, the SDK and the guard), `public-target.md` wins. Settled facts: after a replace, `GuardResult.order_id` is the working order (an atomic replace normally keeps the original id, a cancel-then-place uses the fresh one); single-leg equity/option entries can carry BRACKET/OTO/OCO exits (take-profit limit, stop-loss stop or stop-limit); multi-leg orders cannot carry exits; trailing stops are not available through the kit. GTC becomes GTD: the kit uses 60 days out, or the option's expiration day if sooner, and Public's cap is 90 days. Bracket exits inherit the entry's time in force and expiration. Refuse a pre-market-only or post-market-only session; don't widen it to EXTENDED.
 
 - Broker: Alpaca Securities LLC, Trading API v2 (retail/self-directed). Broker API (partner) noted only where it differs.
 - Last verified: 2026-12-17 (docs fetched 2026-12-17/18; page `updatedAt` stamps noted in Sources)
@@ -177,7 +177,7 @@ Note: alpaca-py `TimeInForce` docstring still says options "day" only; the API r
 | `canceled` | terminal | cancelled |
 | `expired` | terminal (TIF) | expired |
 | `pending_replace` | replace in progress (rejects cancel) | pending replace |
-| `replaced` | terminal for **this id**; successor id in `replaced_by` | REPLACED (Public also gives the replacement a new id) |
+| `replaced` | terminal for **this id**; successor id in `replaced_by` | REPLACED (rare at Public, which normally keeps the id) |
 | `rejected` | terminal | rejected |
 | `stopped`, `suspended`, `calculated` | rare | open / held / filled-pending-calc |
 
@@ -188,14 +188,14 @@ Note: alpaca-py `TimeInForce` docstring still says options "day" only; the API r
 ### 3.4 Replace (PATCH /v2/orders/{id})
 | Point | Alpaca | Public |
 |---|---|---|
-| ID | **Creates a new order with a new id**; old order -> `replaced`, `replaced_by` = new id, new has `replaces` = old id [S5][S11] | cancel-and-replace also creates a new order, under the bot-chosen id (`requestId`; `GuardResult.order_id`); the original ends REPLACED |
+| ID | **Creates a new order with a new id**; old order -> `replaced`, `replaced_by` = new id, new has `replaces` = old id [S5][S11] | cancel-and-replace normally keeps the order's id (staging); the guard's cancel-then-place gives a new one. `GuardResult.order_id` is right in both cases |
 | Fields | `qty` (whole), `limit_price`, `stop_price`, `trail`, `time_in_force`, `client_order_id` (new), `advanced_instructions` [S5] | price / qty |
 | mleg | `limit_price` on replace uses same sign rule (debit +, credit -) [S5]; alpaca-py `ReplaceOrderRequest` rejects non-positive `qty`/`stop_price`/`trail` but not `limit_price`, so a negative credit replace is allowed client-side [S11] | same sign |
 | Not changeable | `extended_hours` flag (options ETH) [S9]; `gtd`/`expires_at`; notional orders; OTO orders [S5][S6] | - |
 | Blocked states | `accepted`, `pending_new`, `pending_cancel`, `pending_replace` [S5] | - |
 | Race | 200 does not guarantee replacement; if old fills first, new is rejected (`order_replace_rejected` on stream) [S5][S8] | handle Public equivalents |
 | Buying power | held at the larger of old/new during replace [S5] | - |
-Migration: keep the bot's id-swap logic, but the new id is the one the bot chose: track `GuardResult.order_id` after a replace (Public's `requestId`); the original ends `REPLACED`. Alpaca's `client_order_id` maps to Public's `order_id`, so give every replacement a fresh one.
+Migration: keep the bot's id-swap logic and store `GuardResult.order_id` after a replace. It is often the id the order already had. Alpaca's `client_order_id` maps to Public's `order_id`, so give every replacement a fresh one.
 
 ### 3.5 Queries / history
 - `GET /v2/orders?status=open|closed|all&limit<=500 (default 50)&after&until&direction&nested&symbols&side&before_order_id/after_order_id` [S15]. `nested=true` puts bracket/mleg children under `legs`.
@@ -247,7 +247,7 @@ Migration: keep the bot's id-swap logic, but the new id is the one the bot chose
 6. **Per-share vs per-contract**: Alpaca prices are per-share premium; cost = price x 100 x qty [S2]. Contract `size` is a string ("100") [S1]; adjusted/non-standard deliverables may differ: check `size` and do not hardcode 100 for sizing math.
 7. **Market mleg**: allowed on Alpaca, not on Public; converting to LIMIT changes fill certainty. Ask.
 8. **GTC -> GTD**: Alpaca GTC already dies at 90 days [S6]; set GTD expiry explicitly. Note Alpaca cancels **opening** orders on contracts expiring today at the 0DTE cutoff (3:15pm ET stocks, 3:30pm broad ETFs) [S19]; Public behaviour may differ.
-9. **Replace changes the id on both** [S5]: on Alpaca the server assigns it (`replaced_by`); on Public the bot assigns it (the replacement's `order_id`, returned as `GuardResult.order_id`). A bot that keeps polling the old id sees `REPLACED` and may wrongly re-submit: switch to the new id.
+9. **Replace always changes the id on Alpaca** (`replaced_by`) [S5], **but normally not on Public**. A bot that follows the fresh id it sent, instead of `GuardResult.order_id`, polls an order that doesn't exist (404) while the real one keeps working.
 10. **Replace qty semantics**: Alpaca `qty` on PATCH is the new total order qty (whole numbers only) [S5]; confirm Public cancel-replace uses total, not remaining, and handle partially filled orders explicitly.
 11. **Paper vs live defaults**: alpaca-py `TradingClient(paper=True)` and `TradingStream(paper=True)` default to **paper** [S11]; legacy `alpaca-trade-api` defaults `APCA_API_BASE_URL` to **live** `https://api.alpaca.markets` [S13]. A bot "tested" on Alpaca paper may have been unintentionally paper; confirm the user's intent before going live on Public. Paper fills are simulated (NBBO, random 10% partials, no size check, no dividends) [S7b], so backtested fill assumptions do not carry over.
 12. **Indicative data**: alpaca-py `OptionDataStream` defaults to `indicative` feed (derived quotes, 15-min delayed trades) [S16][S21]. Price thresholds tuned on it may trigger differently on real quotes.

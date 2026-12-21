@@ -493,7 +493,7 @@ def _replace_request(oid: str, **overrides: Any) -> CancelAndReplaceRequest:
 
 
 def test_mock_replace_applies_expiration_and_stop_and_refuses_finished_orders() -> None:
-    sdk = MockPublicSdkClient()
+    sdk = MockPublicSdkClient(replace_creates_order=True)  # as Public's API spec describes it
     oid = _seed(sdk, order_type=OrderType.STOP_LIMIT, stop_price=Decimal("239.00"))
     till = (dt.datetime.now(dt.timezone.utc) + dt.timedelta(days=5)).replace(microsecond=0)
     gtd = OrderExpirationRequest(time_in_force=TimeInForce.GTD, expiration_time=till)
@@ -547,8 +547,7 @@ def test_live_atomic_replace_with_a_new_cancel_time_reads_back_the_new_expiry() 
     spec["cancelTime"] = till.isoformat()
     new_id = Utils.extract_order_id(c.replace_order(ACCT, oid, spec))
     assert c._last_guard_result.replace_mode == "atomic"
-    assert new_id and new_id != oid
-    assert c.get_order(oid, ACCT).json()["status"] == "REPLACED"
+    assert new_id == oid
     back = c.get_order(new_id, ACCT).json()
     assert (back["duration"], dt.datetime.fromisoformat(back["cancelTime"]), back["price"]) == (
         "GOOD_TILL_CANCEL", till, 1.05

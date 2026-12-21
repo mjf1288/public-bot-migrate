@@ -17,8 +17,7 @@ expected_outcome: |
     placement is kept (exactly once), and the "skip if preview fails"
     behaviour is kept by acting on the guard's result/errors.
   - PUT /orders/{id} reprice: becomes guard.replace_translated with a fresh order id; the
-    later wait and the cancel use GuardResult.order_id of the replacement, not the old id
-    (which would read REPLACED).
+    later wait and the cancel use GuardResult.order_id, which may be the same id as before.
   - Pre-market-only equity buy (duration=pre): Public has no pre-only session; the port
     refuses it or asks the user, and does not silently widen it to EXTENDED or move it to
     CORE. This is called out.

@@ -16,7 +16,7 @@ expected_outcome: |
      (LegIntent quantity 2 per leg on the intent route). Not quantity 4, not ratio 2.
   4. The price walk (mutate trade.order.lmtPrice, re-placeOrder with the same orderId) becomes
      guard.replace_translated / replace_native_order with a fresh replacement id each time; the
-     bot then tracks the order by GuardResult.order_id (the old id ends REPLACED). Each walked
+     bot then tracks the order by GuardResult.order_id (unchanged after an atomic replace). Each walked
      price is still a credit (negative), a nickel smaller, with the same MIN_CREDIT floor, and
      the final cancel goes through guard.cancel_order on the current id.
   5. The long call bracket (parent LMT transmit=False, children LMT take-profit and STP stop
