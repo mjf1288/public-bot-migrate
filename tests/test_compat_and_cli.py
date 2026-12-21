@@ -27,7 +27,7 @@ def test_compat_client_full_options_workflow() -> None:
     assert acct_hash == "ACC123456"
 
     bal = c.get_account(acct_hash, fields=[Client.Account.Fields.POSITIONS]).json()
-    assert bal["securitiesAccount"]["currentBalances"]["buyingPower"] == 50000.0
+    assert bal["securitiesAccount"]["currentBalances"]["buyingPower"] == 600000.0
     assert bal["securitiesAccount"]["positions"][0]["instrument"]["symbol"] == "SPY"
 
     chain = c.get_option_chain(

@@ -42,6 +42,7 @@ from public_api_sdk.models.order import OrderMarketSession, OrderV2
 
 from public_bot_migrate.exceptions import (
     DryRunBlockedError,
+    GuardRateLimitError,
     GuardRejectedError,
     PlacementUncertainError,
     ReplaceIncompleteError,
@@ -1846,14 +1847,16 @@ class ExecutionGuard:
         # Read the clock first, whether or not a cutoff is set: a clock that has started to
         # return naive datetimes raises TypeError here, before anything is sent.
         now_ny = self.now().astimezone(_NY_TZ)
-        if translated.total_contracts > self.config.max_contracts_per_order:
+        # A limit on new risk must never keep a bot in a position it wants to leave.
+        closing = _only_closes(translated)
+        if not closing and translated.total_contracts > self.config.max_contracts_per_order:
             self._reject(
                 f"Order has {translated.total_contracts} option contracts, exceeding "
                 f"max_contracts_per_order={self.config.max_contracts_per_order}.",
                 translated=translated,
             )
 
-        if self.config.symbol_allowlist is not None:
+        if not closing and self.config.symbol_allowlist is not None:
             allowed = set(self.config.symbol_allowlist)
             disallowed = [u for u in translated.underlying_symbols if u not in allowed]
             if disallowed:
@@ -1890,11 +1893,14 @@ class ExecutionGuard:
             if count < self.config.max_orders_per_minute:
                 self._recent_timestamps.append(now_mono)
                 return
-        self._reject(
+            oldest = self._recent_timestamps[0] if self._recent_timestamps else now_mono
+            wait = max(0.0, 60.0 - (now_mono - oldest)) + 0.1
+        reason = (
             f"Rate limit exceeded: {count} orders in last 60s "
-            f"(max_orders_per_minute={self.config.max_orders_per_minute}).",
-            translated=translated,
+            f"(max_orders_per_minute={self.config.max_orders_per_minute})."
         )
+        self._audit_rejection(reason, translated=translated)
+        raise GuardRateLimitError(reason, retry_after_s=wait)
 
     def _check_post_preflight_rules(self, preflight_resp: Any, translated: TranslatedOrder) -> None:
         """Apply max_buying_power_requirement to the preflight.
@@ -1906,9 +1912,12 @@ class ExecutionGuard:
         Any other order (a credit spread, a short option or a short sale) is refused, and so
         is a preflight with none of the three amounts or with an amount that is not a
         number. GuardConfig refuses the cap together with require_preflight=False, so
-        whenever the cap is set it is checked or the order is refused."""
+        whenever the cap is set it is checked or the order is refused.
+
+        An order that only closes is not checked: the cap limits new risk, and Public still
+        applies its own margin rules to the close."""
         cap = self.config.max_buying_power_requirement
-        if cap is None:
+        if cap is None or _only_closes(translated):
             return
         values: dict[str, Decimal] = {}
         for name in ("buying_power_requirement", "estimated_cost", "order_value"):
@@ -1959,6 +1968,16 @@ class ExecutionGuard:
         translated: TranslatedOrder | None = None,
         order_id: str | None = None,
     ) -> None:
+        self._audit_rejection(reason, translated=translated, order_id=order_id)
+        raise GuardRejectedError(reason)
+
+    def _audit_rejection(
+        self,
+        reason: str,
+        *,
+        translated: TranslatedOrder | None = None,
+        order_id: str | None = None,
+    ) -> None:
         self._write_audit(
             action="guard_rejected",
             order_id=order_id or (translated.order_id if translated else ""),
@@ -1968,7 +1987,6 @@ class ExecutionGuard:
             submitted=False,
             reason=reason,
         )
-        raise GuardRejectedError(reason)
 
     def _audit_failure(
         self,
@@ -2245,6 +2263,18 @@ def _opens_option_expiring(translated: TranslatedOrder, day: dt.date) -> bool:
         if expiration == day and _status_str(open_close) != "CLOSE":
             return True
     return False
+
+
+def _only_closes(translated: TranslatedOrder) -> bool:
+    """True when every leg closes a position. An option leg must say CLOSE; a plain equity SELL
+    counts as closing, as Public reads it. A roll, which also opens, is False."""
+    req = translated.order_request
+    legs: list[tuple[Any, Any, Any]]
+    if isinstance(req, MultilegOrderRequest):
+        legs = [(leg.instrument.type, leg.side, leg.open_close_indicator) for leg in req.legs]
+    else:
+        legs = [(req.instrument.type, req.order_side, req.open_close_indicator)]
+    return bool(legs) and all(_open_close(*leg) == "CLOSE" for leg in legs)
 
 
 def _cost_does_not_bound_requirement(

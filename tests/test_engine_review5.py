@@ -394,7 +394,6 @@ class _NoRequirementSdk(MockPublicSdkClient):
     [
         (_spread(qty=100), "is a credit"),
         (_single(side=OrderSide.SELL, limit="1.00"), "sells an option"),
-        (_single(side=OrderSide.SELL, open_close=OpenCloseIndicator.CLOSE), "sells an option"),
         (_equity(side=OrderSide.SELL, open_close=OpenCloseIndicator.OPEN), "opens a short"),
         (
             _multileg(
@@ -407,7 +406,7 @@ class _NoRequirementSdk(MockPublicSdkClient):
             "opens a short",
         ),
     ],
-    ids=["credit-spread", "sell-to-open", "sell-to-close", "short-sale", "debit-spread"],
+    ids=["credit-spread", "sell-to-open", "short-sale", "debit-spread"],
 )
 @pytest.mark.parametrize("unsigned", [False, True], ids=["signed", "unsigned"])
 def test_without_a_requirement_a_credit_or_short_order_is_refused(
@@ -428,16 +427,8 @@ def test_without_a_requirement_a_credit_or_short_order_is_refused(
     [
         _single(),
         _equity("240.00", qty="10"),
-        _equity("240.00", qty="10", side=OrderSide.SELL),
-        _multileg(
-            [  # closing a credit spread for a debit
-                _leg("SPY261217P00713000", OrderSide.BUY, OpenCloseIndicator.CLOSE),
-                _leg("SPY261217P00710000", OrderSide.SELL, OpenCloseIndicator.CLOSE),
-            ],
-            "0.10",
-        ),
     ],
-    ids=["buy-to-open", "buy-shares", "sell-shares", "debit-close-spread"],
+    ids=["buy-to-open", "buy-shares"],
 )
 def test_without_a_requirement_an_order_that_pays_is_checked_against_its_cost(order: Any) -> None:
     sdk = _NoRequirementSdk()
@@ -448,6 +439,28 @@ def test_without_a_requirement_an_order_that_pays_is_checked_against_its_cost(or
         _guard(sdk, live=True, max_buying_power_requirement=Decimal("1")).submit_native_order(
             order[0].model_copy(update={"order_id": str(uuid.uuid4())}), order[1]
         )
+
+
+@pytest.mark.parametrize(
+    "order",
+    [
+        _single(side=OrderSide.SELL, open_close=OpenCloseIndicator.CLOSE),
+        _equity("240.00", qty="10", side=OrderSide.SELL),
+        _multileg(
+            [  # closing a credit spread for a debit
+                _leg("SPY261217P00713000", OrderSide.BUY, OpenCloseIndicator.CLOSE),
+                _leg("SPY261217P00710000", OrderSide.SELL, OpenCloseIndicator.CLOSE),
+            ],
+            "0.10",
+        ),
+    ],
+    ids=["sell-to-close", "sell-shares", "debit-close-spread"],
+)
+@pytest.mark.parametrize("unsigned", [False, True], ids=["signed", "unsigned"])
+def test_the_cap_never_holds_back_a_close(order: Any, unsigned: bool) -> None:
+    sdk = _NoRequirementSdk(unsigned=unsigned)
+    guard = _guard(sdk, live=True, max_buying_power_requirement=Decimal("1"))
+    assert guard.submit_native_order(*order).submitted
 
 
 # --- 4: an order that ended after part of it filled is not a plain failure ---

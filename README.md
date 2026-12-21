@@ -33,11 +33,11 @@ On Path A every order action (place, cancel, replace) goes through `ExecutionGua
 | Limit | Default | Environment variable | How it is counted |
 |---|---|---|---|
 | Live trading | off | `PUBLIC_LIVE=1` | |
-| Max contracts per order | 20 | `PUBLIC_MAX_CONTRACTS` | Contracts summed over every option leg: a 6-lot iron condor is 24. |
-| Max buying-power requirement | none | `PUBLIC_MAX_BPR` | From the preflight. If the preflight leaves it out, a debit order is checked against its cost; a credit order, or any order that sells to open, is refused. |
-| Symbol allowlist | none (all) | `PUBLIC_SYMBOL_ALLOWLIST=SPY,XSP,SPXW` | Underlyings of every leg. |
+| Max contracts per order | 20 | `PUBLIC_MAX_CONTRACTS` | Contracts summed over every option leg: a 6-lot iron condor is 24. Orders that only close are never blocked. |
+| Max buying-power requirement | none | `PUBLIC_MAX_BPR` | From the preflight. If the preflight leaves it out, a debit order is checked against its cost; a credit order, or any order that sells to open, is refused. Orders that only close are not checked. |
+| Symbol allowlist | none (all) | `PUBLIC_SYMBOL_ALLOWLIST=SPY,XSP,SPXW` | Underlyings of every leg. Orders that only close are never blocked. |
 | 0DTE entry cutoff (New York time) | 15:45 | `PUBLIC_0DTE_CUTOFF_ET` (`off` to disable) | Orders that open a position in a contract expiring today; orders that only close are never blocked. |
-| Max orders per minute | 10 | `PUBLIC_MAX_ORDERS_PER_MIN` | Placements and replacements, in dry-run too, shared by every guard on the same SDK client object. |
+| Max orders per minute | 10 | `PUBLIC_MAX_ORDERS_PER_MIN` | Placements and replacements, in dry-run too, shared by every guard on the same SDK client object. **This one also covers closing orders**: `GuardRateLimitError.retry_after_s` says how long to wait. |
 | Replace cancel wait | 10 s | `PUBLIC_REPLACE_CANCEL_TIMEOUT_S` | How long a cancel-then-place waits for Public to confirm the cancel. |
 | Audit log | none | `PUBLIC_AUDIT_LOG=path.jsonl` | |
 

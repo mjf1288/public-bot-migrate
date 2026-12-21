@@ -7,7 +7,7 @@ public-bot-migrate verify bot.py                   # offline, against the built-
 public-bot-migrate verify --live-preflight bot.py  # real reads and preflights at Public, writes still blocked
 ```
 
-A pass prints `[PASS] ... broker_writes=0`. Anything else prints `[FAIL]` with the reason and exits non-zero.
+A pass prints `[PASS] ... broker_writes=0` and exits 0. A clean run that built no order prints `[NO ORDERS]` and exits 3, because it proved nothing about the bot's orders: the market was closed, the strategy was paused, or an exception was swallowed. Anything else prints `[FAIL]` with the reason and exits 1.
 
 `verify` is a safety net for a bot under migration, written by a normal developer. It is not a sandbox for hostile code (see [What verify does not see](#what-verify-does-not-see)). It needs macOS or Linux; elsewhere it raises `MigrationError`, and `scan` and `run` still work.
 
@@ -42,6 +42,7 @@ In a mock run (the default):
 - There is no made-up account. An account-scoped call without `account_id` uses `config.default_account_number`, or raises `ValueError('No account ID provided')`, as the SDK does. Give a native bot an account in its `PublicApiClientConfiguration`, or look one up with `get_accounts()` (see `examples/*/after_native.py`). `easy_client()` still reads `PUBLIC_ACCOUNT_ID`.
 - The mock's date is today's date in New York. It lists expirations for today (on any day, so a 0DTE bot can be verified on a weekend), every weekday of the next 14 days, then every Friday out to 90 days. Its responses are the SDK's own model objects with every field set, and its methods take the SDK's parameter names.
 - `client.api_client` reads like the SDK's (`timeout`, `base_url`, an editable `session.headers`), but any actual request through it raises `VerifyMockMissing`. So does a read the mock cannot serve; the error names it. Use `--live-preflight` for those.
+- The mock account holds $300,000 in cash and 200 shares of SPY. `get_bars` returns a made-up price history that ends at the mock quote.
 - `preflights=` counts preflights the mock answered. In `--live-preflight` it counts each preflight request sent to Public, however it was sent (client method, `strategy_preflight`, raw `api_client.post`), including ones Public answered with an error.
 
 In `--live-preflight`, reads and preflights go to Public with your key; every write is still blocked and fails the run.

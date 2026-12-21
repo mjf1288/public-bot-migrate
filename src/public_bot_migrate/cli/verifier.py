@@ -251,6 +251,12 @@ class VerifyResult:
     broker_write_count: int = 0
     simulated_order_count: int = 0
 
+    @property
+    def reached_an_order(self) -> bool:
+        """Whether the run preflighted or placed anything. A pass without it proves nothing
+        about the bot's orders."""
+        return bool(self.preflight_count or self.simulated_order_count or self.placed_order_count)
+
 
 def verify_script(
     script_path: Path,
