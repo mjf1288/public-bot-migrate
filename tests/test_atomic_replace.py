@@ -548,7 +548,26 @@ def test_new_order_is_found_when_the_answer_names_an_original_that_still_reads_n
         return SimpleNamespace(order_id=oid)
 
     sdk.cancel_and_replace_order = slow_status  # type: ignore[method-assign]
-    assert g.replace_native_order(oid, *new).order_id == new[0].order_id
+    with pytest.warns(RuntimeWarning, match="Both may be working"):
+        assert g.replace_native_order(oid, *new).order_id == new[0].order_id
+
+
+@pytest.mark.parametrize("status", [OrderStatus.FILLED, OrderStatus.CANCELLED])
+def test_refusal_for_an_order_that_is_already_final_is_reported_at_once(
+    status: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("public_bot_migrate.guard.engine._READ_AFTER_PLACE_RETRY_S", 5.0)
+    sdk = _Kept()
+    g, oid = _placed(sdk)
+
+    def too_late(*_: Any, **__: Any) -> Any:
+        sdk._orders_by_id[oid].status = status
+        raise ApiValidationError("too late", 400, {})
+
+    sdk.cancel_and_replace_order = too_late  # type: ignore[method-assign]
+    g._sleep = lambda _: pytest.fail("waited")
+    with pytest.raises(ApiValidationError, match="too late"):
+        g.replace_native_order(oid, *_order("1.10"))
 
 
 def test_partial_fill_before_a_new_order_took_over_is_reported() -> None:

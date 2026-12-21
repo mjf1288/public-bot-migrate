@@ -11,6 +11,7 @@ from zoneinfo import ZoneInfo
 
 import pytest
 from public_api_sdk import InstrumentType, OrderSide, OrderStatus, OrderType
+from public_api_sdk.exceptions import NotFoundError, ServerError
 from public_api_sdk.exceptions import ValidationError as ApiValidationError
 
 from public_bot_migrate.compat.mock_sdk import MockPublicSdkClient
@@ -29,6 +30,7 @@ class _Staging(MockPublicSdkClient):
         super().__init__(**kwargs)
         self.shares = Decimal(5)  # held before the run: must still be there afterwards
         self.fills = True
+        self.exits_show = True
 
     def get_quotes(self, instruments: Any, account_id: str | None = None) -> Any:
         return [SimpleNamespace(last=Decimal("12.34"), bid=None, ask=None) for _ in instruments]
@@ -59,14 +61,13 @@ class _Staging(MockPublicSdkClient):
         self.shares += order.quantity if order_request.order_side == OrderSide.BUY else -order.quantity
         exits = [(OrderType.LIMIT, "limit_price", order_request.take_profit),
                  (OrderType.STOP, "stop_price", order_request.stop_loss)]
-        order.bracket_id = str(uuid.uuid4()) if any(leg for _, _, leg in exits) else None
+        exits = [e for e in exits if e[2]] if self.exits_show else []
         for kind, field, leg in exits:
-            if leg:
-                oid = str(uuid.uuid4())
-                self._orders_by_id[oid] = SimpleNamespace(**{
-                    **vars(order), "order_id": oid, "type": kind, "side": OrderSide.SELL,
-                    "status": OrderStatus.NEW, "filled_quantity": Decimal(0), "limit_price": None,
-                    "stop_price": None, field: getattr(leg, field)})
+            oid = str(uuid.uuid4())
+            self._orders_by_id[oid] = SimpleNamespace(**{
+                **vars(order), "order_id": oid, "type": kind, "side": OrderSide.SELL,
+                "status": OrderStatus.NEW, "filled_quantity": Decimal(0), "limit_price": None,
+                "stop_price": None, field: getattr(leg, field)})
         return resp
 
     def cancel_and_replace_order(self, request: Any, account_id: str | None = None) -> Any:
@@ -102,6 +103,7 @@ def test_a_new_order_under_the_request_id_is_reported_and_cancelled(capsys: Any)
     sdk = _Staging(replace_creates_order=True)
     run = _run(sdk, "equity")
     assert run.answers["equity"]["request id exists as an order"] is True
+    assert run.answers["equity"]["second replace of the same order works"] is True
     assert not run.report() and "CHANGED (was True)" in capsys.readouterr().out
     assert _open(sdk) == []
 
@@ -144,6 +146,109 @@ def test_a_position_that_does_not_show_the_share_is_reported() -> None:
     run.held = lambda: Decimal(5)
     run.run(["oto"])
     assert "position changed by 0, expected 1" in run.leftovers[0]
+
+
+@pytest.mark.parametrize("name", ["equity", "option", "spread", "ratio", "same-day"])
+@pytest.mark.parametrize("filled, status", [(1, "FILLED"), (1, "CANCELLED")])
+def test_a_resting_order_that_filled_is_listed(name: str, filled: int, status: str) -> None:
+    sdk = _Staging()
+    read = sdk.get_order
+
+    def surprise(order_id: str, account_id: str | None = None) -> Any:
+        order = read(order_id, account_id)
+        order.status, order.filled_quantity = OrderStatus(status), Decimal(filled)
+        return order
+
+    sdk.get_order = surprise  # type: ignore[method-assign]
+    [line] = _run(sdk, name).leftovers
+    assert "filled 1 but was meant to rest" in line
+
+
+@pytest.mark.parametrize("name", ["equity", "spread", "oto"])
+def test_an_order_whose_answer_was_lost_is_found_and_undone(name: str) -> None:
+    sdk = _Staging()
+    hidden = {"reads": 2}
+    read, place, place_legs = sdk.get_order, sdk.place_order, sdk.place_multileg_order
+
+    def lose(send: Any) -> Any:
+        def sent(request: Any, account_id: str | None = None) -> Any:
+            send(request, account_id)
+            if request.order_id == sdk.placed_orders[0].order_id:
+                raise TimeoutError("read timed out")
+            return SimpleNamespace(order_id=request.order_id)
+        return sent
+
+    def late(order_id: str, account_id: str | None = None) -> Any:
+        if hidden["reads"]:
+            hidden["reads"] -= 1
+            raise NotFoundError("not yet", 404, {})
+        return read(order_id, account_id)
+
+    sdk.place_order, sdk.place_multileg_order = lose(place), lose(place_legs)  # type: ignore[method-assign]
+    sdk.get_order = late  # type: ignore[method-assign]
+    run = script.Run(sdk, equity="F", underlying="SPY", timeout=0.5, pause=0.0)
+    run.run([name])
+    assert run.leftovers == [] and _open(sdk) == [] and sdk.shares == 5
+
+
+def test_an_order_that_never_shows_is_listed() -> None:
+    sdk = _Staging()
+
+    def lost(*_: Any, **__: Any) -> Any:
+        raise TimeoutError("read timed out")
+
+    sdk.place_order = lost  # type: ignore[method-assign]
+    assert "never became visible" in _run(sdk, "equity").leftovers[0]
+
+
+def test_nothing_is_sold_while_an_exit_may_be_open() -> None:
+    sdk = _Staging()
+    sdk.exits_show = False
+    assert "only 0 of 2 exits" in _run(sdk, "bracket").leftovers[0]
+    assert sdk.shares == 6
+    sdk = _Staging()
+    sdk.cancel_order = lambda *a, **k: None  # type: ignore[method-assign]
+    assert any("1 F bought by this run may still be held" in x for x in _run(sdk, "oto").leftovers)
+    assert sdk.shares == 6
+
+
+@pytest.mark.parametrize("name", ["equity", "bracket"])
+def test_an_outage_is_not_taken_for_a_refusal(name: str) -> None:
+    sdk = _Staging()
+
+    def down(*_: Any, **__: Any) -> Any:
+        raise ServerError("unavailable", 503, {})
+
+    sdk.cancel_and_replace_order = down  # type: ignore[method-assign]
+    run = _run(sdk, name)
+    assert not run.report() and not any("accepted" in q or "refused" in q for q in run.answers[name])
+    assert run.leftovers == [] and _open(sdk) == []
+
+
+def test_refused_quantity_change_is_told_apart_from_a_refused_second_replace() -> None:
+    sdk = _Staging()
+    real = sdk.cancel_and_replace_order
+
+    def no_quantity(request: Any, account_id: str | None = None) -> Any:
+        if request.quantity != 1:
+            raise ApiValidationError("quantity", 400, {"code": 7})
+        return real(request, account_id)
+
+    sdk.cancel_and_replace_order = no_quantity  # type: ignore[method-assign]
+    got = _run(sdk, "option").answers["option"]
+    assert got["second replace of the same order works"] and not got["quantity can be changed"]
+
+
+def test_the_account_id_is_removed_from_error_texts() -> None:
+    sdk = _Staging()
+
+    def fail(*_: Any, **__: Any) -> Any:
+        raise ConnectionError("Max retries exceeded with url: /trading/ACC9/quotes")
+
+    sdk.get_quotes = fail  # type: ignore[method-assign]
+    run = script.Run(sdk, equity="F", underlying="SPY", timeout=0.0, pause=0.0, account="ACC9")
+    run.run(["equity"])
+    assert "Max retries" in str(run.notes) and "ACC9" not in str(run.notes)
 
 
 def test_open_orders_on_the_stock_skip_the_check() -> None:
