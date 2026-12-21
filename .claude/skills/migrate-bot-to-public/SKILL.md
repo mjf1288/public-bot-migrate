@@ -102,6 +102,7 @@ End with this report, in this order, so the trader can review it quickly:
 | # | Source order (in words) | Public order | Test |
 ### Behaviour changes the trader must accept
 (each with why: GTC→GTD with the actual end date, SPX→SPXW, exits now bot-managed, …)
+(if the bot ran on a paper account: Public has no paper account. Dry-run is the only safe mode, and PUBLIC_LIVE=1 trades real money.)
 ### Refused / not migrated
 ### How to go live
 1. Set PUBLIC_API_SECRET_KEY (and PUBLIC_ACCOUNT_ID) in the environment.

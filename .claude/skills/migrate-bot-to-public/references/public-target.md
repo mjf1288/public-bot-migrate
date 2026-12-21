@@ -156,6 +156,8 @@ def wait_for(order_id, seconds):
 - **Catch errors around the submit as well as the preflight.** The guard's own limits are checked on submit, so a `GuardRejectedError` or `APIError` there should skip that trade, not end the bot.
 - **Keep both ids while a replace is in progress**: the working order's id and the fresh one you are sending. Then store `GuardResult.order_id` as the only id. If the bot crashes in between, look up both. Overwriting the working id with the fresh one before the answer can lose a live order, because an atomic replace normally keeps the original id.
 - **Move a walked price only after the replace succeeds.** Otherwise the next step skips a price.
+- **Give a walk an end that doesn't depend on a replace succeeding.** If Public keeps refusing the replace, the bot must still reach its time limit, cancel the order and go on to its other jobs. Wait between tries: each one counts toward the guard's orders-per-minute limit, which a protective stop may need.
+- **When a stop is moved by cancel-then-place, check that the new stop is working.** If it was rejected, place the old one again or close the position. Never just drop its record, because the position then has no stop.
 - **Decide what a partial fill does.** The guard refuses to replace a partly filled order. Cancel it, confirm, and re-place only the unfilled remainder, or let the rest stand. Say which. Filled contracts need their exits either way.
 - **Don't start a new entry while the previous one is unresolved**, and don't overwrite its saved id.
 - **Track positions by the bot's own fills, not by net account position**, when several spreads can share a strike or expiry: one spread's long leg can cancel out another's short leg, and an exit gated on the net never goes out.
