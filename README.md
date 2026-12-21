@@ -77,6 +77,7 @@ PUBLIC_LIVE=1 public-bot-migrate run examples/0dte_credit_spread/after_shim.py
 - `.claude/skills/migrate-bot-to-public/` — the Claude Code migration skill: workflow, a reference per source broker (each with the date it was last checked and the official docs to re-check), the Public target reference, and a scanner that finds a bot's broker calls
 - `agents/` — agent migration contract (`AGENTS.md`) for Cursor and other agents, MCP verification guide, and copy-paste prompts; the Schwab subagent is `.claude/agents/schwab-migrator.md`
 - `MIGRATION_MAP.md` — full method/field/enum mapping and v1 gaps
+- `docs/staging-test-plan.md` — what is confirmed on Public's staging about replaced orders, and a script to check the rest
 - `docs/adding-a-broker.md` — how to add TastyTrade, Alpaca, Tradier or IBKR on top of `OrderIntent`
 - `docs/launch-playbook.md` — distribution & white-glove migration outreach playbook
 
