@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import datetime as dt
 import re
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from types import SimpleNamespace
 from typing import Any
+from zoneinfo import ZoneInfo
 
-from public_api_sdk import InstrumentType
+from public_api_sdk import InstrumentType, OrderExpirationRequest, TimeInForce
 
 from public_bot_migrate.exceptions import MigrationError, UnsupportedOrderError
 
@@ -129,6 +130,43 @@ def to_public_option_symbol(symbol: str, *, remap_pm_settled: bool = True) -> st
 def to_schwab_option_symbol(symbol: str) -> str:
     """Convert a Public or TDA option symbol into Schwab's 21-char space-padded OSI."""
     return parse_option_symbol(symbol).to_schwab_osi()
+
+
+_NEW_YORK = ZoneInfo("America/New_York")
+
+
+def expires_on(symbols: Iterable[Any], day: dt.date) -> bool:
+    """True when one of ``symbols`` is an option that expires on ``day``."""
+    names = [str(s) for s in symbols]
+    return any(parse_option_symbol(s).expiration == day for s in names if is_option_symbol(s))
+
+
+def is_day_order(expiration: Any, symbols: Iterable[Any], day: dt.date) -> bool:
+    """True when an order that is sent or replaced on ``day`` ends with that day. Public reports
+    a DAY order in an option that expires the same day as GTD, ending that afternoon."""
+    tif = getattr(expiration, "time_in_force", None)
+    tif = str(getattr(tif, "value", tif))
+    until = getattr(expiration, "expiration_time", None)
+    if tif != "GTD" or until is None:
+        return tif == "DAY"
+    until = until if until.tzinfo else until.replace(tzinfo=dt.timezone.utc)
+    return until.astimezone(_NEW_YORK).date() == day and expires_on(symbols, day)
+
+
+def reported_expiration(expiration: Any, symbols: Iterable[Any], at: dt.datetime) -> Any:
+    """The expiration that Public reports for an order sent or replaced at ``at`` (aware)."""
+    symbols, day = list(symbols), at.astimezone(_NEW_YORK).date()
+    tif = getattr(expiration, "time_in_force", None)
+    if str(getattr(tif, "value", tif)) != "DAY" or not expires_on(symbols, day):
+        return expiration
+    close = dt.datetime.combine(day, dt.time(16, 1), _NEW_YORK).astimezone(dt.timezone.utc)
+    return OrderExpirationRequest(time_in_force=TimeInForce.GTD, expiration_time=close)
+
+
+def order_symbols(order: Any) -> list[str]:
+    """The traded symbols of an order or an order request: its legs', or its own."""
+    parts = getattr(order, "legs", None) or [order]
+    return [str(getattr(getattr(part, "instrument", None), "symbol", "")) for part in parts]
 
 
 def multileg_instrument(legs: Sequence[Any]) -> SimpleNamespace:

@@ -3,18 +3,30 @@
 They pin the shapes that the guard's replace logic and the Schwab read-back depend on.
 """
 
+import dataclasses
+import datetime as dt
+import uuid
 from decimal import Decimal
+from types import SimpleNamespace
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import pytest
-from public_api_sdk.models.order import OrderV2
-from schwab.orders.options import bull_put_vertical_open
+from public_api_sdk import OpenCloseIndicator, OrderSide
+from public_api_sdk.models.order import OrderClass, OrderV2, StopLoss
+from schwab.orders.options import (
+    bull_put_vertical_open,
+    option_buy_to_open_limit,
+    option_sell_to_close_limit,
+)
 
 from public_bot_migrate.compat.mock_sdk import MockPublicSdkClient
-from public_bot_migrate.guard.engine import _atomic_eligible, _has_terms
+from public_bot_migrate.exceptions import GuardRejectedError
+from public_bot_migrate.guard.engine import ExecutionGuard, GuardConfig, _atomic_eligible, _has_terms
 from public_bot_migrate.translate.orders import translate_schwab_order
 from public_bot_migrate.translate.responses import order_to_schwab_order
 
+DAY = dt.date(2026, 11, 23)
 OID = "1604d5a6-0000-4000-8000-f8f45a28ecbd"
 
 
@@ -52,8 +64,8 @@ def test_recorded_spread_is_replaced_atomically_and_its_terms_are_recognised() -
     after = _recorded("-19.00", "2026-11-23T20:40:34.120Z")
     new = _credit("19.00")
     assert _atomic_eligible(before, new)
-    assert not _has_terms(before, new) and _has_terms(after, new)
-    assert not _has_terms(after, _credit("19.00", qty=2))
+    assert not _has_terms(before, new, DAY) and _has_terms(after, new, DAY)
+    assert not _has_terms(after, _credit("19.00", qty=2), DAY)
 
 
 def test_recorded_spread_reads_back_as_a_credit() -> None:
@@ -74,3 +86,93 @@ def test_mock_reports_a_spread_the_way_public_does(credit: bool) -> None:
     mock = sdk.get_order(request.order_id)
     assert (mock.instrument.symbol, mock.side.value) == (real.instrument.symbol, real.side.value)
     assert mock.open_close_indicator is None and mock.quantity == real.quantity
+    assert mock.equity_market_session == real.equity_market_session.value
+
+
+# --- Options that expire today: Public reports a DAY order as GTD ---
+
+EXPIRY = dt.date(2026, 12, 7)
+
+
+def _same_day(limit: str = "1.00", **changes: Any) -> OrderV2:
+    return OrderV2(**{
+        "orderId": OID, "bracketId": None,
+        "instrument": {"symbol": "SPY261207C00700000", "type": "OPTION"},
+        "createdAt": "2026-12-07T19:50:00Z", "type": "LIMIT", "side": "BUY", "status": "NEW",
+        "quantity": "1", "limitPrice": limit, "openCloseIndicator": "OPEN", "legs": None,
+        "expiration": {"timeInForce": "GTD", "expirationTime": "2026-12-07T21:01:00Z"},
+        "equityMarketSession": "REGULAR", "trades": [], **changes,
+    })
+
+
+def _day_buy(symbol: str = "SPY   261207C00700000") -> Any:
+    return translate_schwab_order(option_buy_to_open_limit(symbol, 1, "1.00"))
+
+
+def test_day_order_in_an_expiring_option_is_recognised_as_gtd() -> None:
+    new = _day_buy()
+    assert _has_terms(_same_day(), new, EXPIRY)
+    assert not _has_terms(_same_day("0.95"), new, EXPIRY)
+    assert not _has_terms(_same_day(), new, EXPIRY - dt.timedelta(days=1))
+    later = {"timeInForce": "GTD", "expirationTime": "2026-12-08T21:01:00Z"}
+    assert not _has_terms(_same_day(expiration=later), new, EXPIRY)
+
+
+def test_day_order_in_an_expiring_option_reads_back_as_day() -> None:
+    back = order_to_schwab_order(_same_day())
+    assert back["duration"] == "DAY" and "cancelTime" not in back
+    earlier = order_to_schwab_order(_same_day(createdAt="2026-12-04T19:50:00Z"))
+    assert earlier["duration"] == "GOOD_TILL_CANCEL"
+
+
+def _today_order(price: str, today: dt.date) -> Any:
+    symbol = f"SPY   {today:%y%m%d}C00700000"
+    return translate_schwab_order(option_buy_to_open_limit(symbol, 1, price))
+
+
+@pytest.mark.parametrize("live", [True, False])
+def test_same_day_price_walk_is_confirmed_without_warnings(live: bool) -> None:
+    today = dt.datetime.now(ZoneInfo("America/New_York")).date()
+    sdk = MockPublicSdkClient()
+    guard = ExecutionGuard(sdk, GuardConfig(live=live, zero_dte_cutoff_et=None))
+    oid = guard.submit_translated(_today_order("1.00", today)).order_id
+    for price in ("1.05", "1.10"):
+        res = guard.replace_translated(oid, _today_order(price, today))
+        assert (res.order_id, res.replace_mode, res.warnings) == (oid, "atomic", ())
+        order = guard.get_order(oid)
+        assert order.limit_price == Decimal(price)
+        assert order.expiration.time_in_force.value == "GTD"  # as Public reports it
+
+
+@pytest.mark.parametrize("live", [True, False])
+def test_same_day_bracket_exit_can_be_moved_with_a_day_order(live: bool) -> None:
+    today = dt.datetime.now(ZoneInfo("America/New_York")).date()
+    sdk = MockPublicSdkClient()
+    entry = _today_order("1.00", today).order_request
+    sdk.place_order(entry)
+    exit_ = SimpleNamespace(**{
+        **vars(sdk.get_order(entry.order_id)), "order_id": str(uuid.uuid4()),
+        "bracket_id": str(uuid.uuid4()), "side": OrderSide.SELL, "limit_price": Decimal("2.00"),
+        "open_close_indicator": OpenCloseIndicator.CLOSE,
+    })
+    sdk._orders_by_id[exit_.order_id] = exit_
+    symbol = f"SPY   {today:%y%m%d}C00700000"
+    guard = ExecutionGuard(sdk, GuardConfig(live=live, zero_dte_cutoff_et=None))
+    res = guard.replace_translated(
+        exit_.order_id, translate_schwab_order(option_sell_to_close_limit(symbol, 1, "2.10"))
+    )
+    assert (res.order_id, res.replace_mode, res.warnings) == (exit_.order_id, "atomic", ())
+
+
+def test_new_bracket_entry_is_never_replaced_even_before_its_bracket_id_shows() -> None:
+    sdk = MockPublicSdkClient()
+    guard = ExecutionGuard(sdk, GuardConfig(live=True, zero_dte_cutoff_et=None))
+    plain = _day_buy("SPY   270115C00700000")
+    entry = plain.order_request.model_copy(update={
+        "order_class": OrderClass.OTO, "stop_loss": StopLoss(stop_price=Decimal("0.50")),
+    })
+    oid = guard.submit_translated(dataclasses.replace(plain, order_request=entry)).order_id
+    sdk._orders_by_id[oid].bracket_id = None
+    with pytest.raises(GuardRejectedError, match="entry of a bracket"):
+        guard.replace_translated(oid, _day_buy("SPY   270115C00700000"))
+    assert sdk.cancelled_order_ids == [] and sdk.replace_requests == []

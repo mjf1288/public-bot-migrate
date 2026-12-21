@@ -5,10 +5,16 @@ from __future__ import annotations
 import datetime as dt
 from decimal import Decimal
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from public_bot_migrate.exceptions import MigrationError
 from public_bot_migrate.translate.status import public_status_to_schwab
-from public_bot_migrate.translate.symbols import parse_option_symbol, to_schwab_option_symbol
+from public_bot_migrate.translate.symbols import (
+    is_day_order,
+    order_symbols,
+    parse_option_symbol,
+    to_schwab_option_symbol,
+)
 
 
 def _f(value: Decimal | float | int | str | None, default: float = 0.0) -> float:
@@ -297,6 +303,11 @@ def _schwab_instruction(side: Any, open_close: Any, *, is_option: bool) -> str:
     return s
 
 
+def _ny_day(at: dt.datetime) -> dt.date:
+    aware = at if at.tzinfo else at.replace(tzinfo=dt.timezone.utc)
+    return aware.astimezone(ZoneInfo("America/New_York")).date()
+
+
 def order_to_schwab_order(order: Any) -> dict[str, Any]:
     """Convert a Public Order model into Schwab's `get_order` JSON dict.
 
@@ -392,8 +403,9 @@ def order_to_schwab_order(order: Any) -> dict[str, Any]:
     # Fields a bot needs to read an order back and replace it without changing its terms.
     expiration = getattr(order, "expiration", None)
     tif = _enum_str(getattr(expiration, "time_in_force", None))
-    if tif == "DAY":
-        out["duration"] = "DAY"
+    sent = created if isinstance(created, dt.datetime) else None
+    if tif == "DAY" or (sent is not None and is_day_order(expiration, order_symbols(order), _ny_day(sent))):
+        out["duration"] = "DAY"  # also a same-day option order, which Public reports as GTD
     elif tif == "GTD":
         # Public has no GTC; the kit sends Schwab GTC as GTD, so it reads back as GTC.
         out["duration"] = "GOOD_TILL_CANCEL"
