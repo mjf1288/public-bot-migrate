@@ -142,8 +142,9 @@ BROKERS: dict[str, dict[str, list[str]]] = {
         "replace": [r"\.replace_order(_by_id)?\(", r"\bReplaceOrderRequest\b"],
         "orders_read": [r"\.get_orders?\(", r"\.get_order_by_(id|client_id)\(", r"\.list_orders\("],
         "reads": [
-            r"\.get_(account|all_positions|open_position|option_chain|option_contracts|stock_latest_quote|option_latest_quote|option_snapshot|stock_bars|option_bars)\(",
+            r"\.get_(account|all_positions|open_position|option_chain|option_contracts|stock_latest_(quote|bar|trade)|option_latest_(quote|trade)|option_snapshot|stock_snapshot|stock_bars|option_bars|clock|calendar)\(",
             r"\bGetOptionContractsRequest\b",
+            r"\.get\(\s*['\"]/(v2/)?(account|positions|orders|clock|calendar)",
         ],
         "stream": [
             r"\b(TradingStream|StockDataStream|OptionDataStream|Stream)\s*\(",
@@ -268,7 +269,8 @@ def print_text(res: dict) -> None:
         missing = [c for c in ("place", "cancel", "orders_read") if not entry[c]]
         if missing:
             print(f"-- no direct hits for: {', '.join(missing)} (check the bot's own wrappers)")
-    print("\nNext: read the code around each hit and write the inventory table (SKILL.md step 2).")
+    print("\nThis is a text search and it misses calls: raw requests, renamed imports, own wrappers.")
+    print("Next: read the code around each hit and write the inventory table (SKILL.md step 2).")
 
 
 def main(argv: list[str] | None = None) -> int:

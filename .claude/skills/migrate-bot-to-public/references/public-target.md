@@ -11,6 +11,7 @@ Checked against `publicdotcom-py` 0.2.2 and this repo's `public_bot_migrate`. If
 6. What Public and the kit cannot express
 7. Risk limits and configuration
 8. Order-equivalence test template
+9. Driver script for order sites that a normal run doesn't reach
 
 ---
 
@@ -26,7 +27,10 @@ client = PublicApiClient(
     config=PublicApiClientConfiguration(default_account_number=os.environ.get("PUBLIC_ACCOUNT_ID")),
 )
 if not client.config.default_account_number:            # the SDK never picks an account itself
-    client.config.default_account_number = client.get_accounts().accounts[0].account_id
+    accounts = client.get_accounts().accounts
+    if len(accounts) != 1:                              # never guess which account to trade
+        raise SystemExit("Set PUBLIC_ACCOUNT_ID: this login has %d accounts" % len(accounts))
+    client.config.default_account_number = accounts[0].account_id
 guard = ExecutionGuard(client, GuardConfig.from_env())   # dry-run unless PUBLIC_LIVE=1
 ```
 
@@ -162,6 +166,11 @@ def wait_for(order_id, seconds):
 - **Don't start a new entry while the previous one is unresolved**, and don't overwrite its saved id.
 - **Track positions by the bot's own fills, not by net account position**, when several spreads can share a strike or expiry: one spread's long leg can cancel out another's short leg, and an exit gated on the net never goes out.
 - **An exit managed by the bot needs its own order type to work.** Send a triggered stop-out as `DAY`, so it doesn't depend on the same longer expiration as the resting take-profit.
+- **A kill switch must work on the worst day.** It has to run when the account value is zero, negative or unreadable, and one failed read must not stop the rest: retry it, carry on with the other positions, and send an alert that names what is still open. Cancel first, then buy back shorts, and sell the longs that cover a short only after its buy-back has **filled**. "Accepted" isn't closed, and an accepted order can still be rejected.
+- **Closing orders pass the contract, symbol and buying-power limits, but not the orders-per-minute limit.** On `GuardRateLimitError`, wait `retry_after_s` and submit again. An order that also opens (a roll) gets every limit.
+- **Tell someone when an exit can't go out.** A refused or rejected close, or a missing quote on an open position, needs an alert, not only a log line.
+- **Every end of a watched order needs a next step**, including `REPLACED` (someone changed it outside the bot) and a `DAY` order whose day is over. A record that stays "working" forever switches the stop off.
+- **A failed order undoes only its own step.** When a covered call is rejected, the shares are still there: go back to "holds shares", not to the start of the cycle.
 - **Two copies of the bot double every order.** If the source relied on the broker to prevent that (IBKR's client id, for example), add a lock file.
 
 ## 5. Reads
@@ -175,8 +184,11 @@ def wait_for(order_id, seconds):
 | Missing quotes | An option's bid or ask can be null when nobody is quoting. When pricing an entry, treat that as no trade. When valuing a position to close, a null bid is worth 0, so a worthless long leg doesn't block taking profit. |
 | Greeks | in the chain (`option_details.greeks`) or `client.get_option_greeks(...)` |
 | Spread quote | `client.get_strategy_quote(...)` |
-| Price history | `client.get_bars(symbol, BarPeriod..., aggregation=...)` |
+| Price history | `client.get_bars(symbol, BarPeriod.YEAR, aggregation=BarAggregation.ONE_DAY).regular_market.bars`, oldest first; `timestamp` is text. **Unconfirmed:** the timestamp format, whether today's unfinished bar is included, and split adjustment. An indicator depends on all three, so check them with a read-only call before going live. |
+| Fill price | `order.average_price`. **Unconfirmed:** whether a multi-leg credit reads back negative. Decide credit or debit from the order you sent, use the absolute value, and say so in the report. |
 | Order and trade events | `client.stream(accounts=..., on_order=..., on_trade=...)` returns an `AccountStream` |
+| Market hours | Public has no clock or calendar call. Use the bot's own calendar or a maintained one, with half days, and say when it runs out. |
+| Day-trade count | The SDK has no equivalent of a broker's day-trade counter. A count of the bot's own round trips misses trades made elsewhere in the account: report it. |
 | Price stream | `PriceStream(PriceSubscriptionManager(...))`; check the SDK README for the current call before writing it |
 | Symbols | Chains, quotes and positions use compact OSI (`SPY261218P00600000`). Order read-backs through the Schwab shim use padded OSI. `to_public_option_symbol` / `to_schwab_option_symbol` convert. |
 
@@ -199,7 +211,7 @@ Market data isn't charged per call. Still keep polling loops modest: a bot that 
 
 ## 7. Risk limits (environment variables read by `GuardConfig.from_env()`)
 
-`PUBLIC_LIVE=1` (off by default), `PUBLIC_MAX_CONTRACTS` (20, summed over legs), `PUBLIC_MAX_BPR`, `PUBLIC_SYMBOL_ALLOWLIST`, `PUBLIC_0DTE_CUTOFF_ET` (15:45), `PUBLIC_MAX_ORDERS_PER_MIN` (10, placements and replaces), `PUBLIC_REPLACE_CANCEL_TIMEOUT_S` (10), `PUBLIC_AUDIT_LOG`. If the source bot had its own limits (max size, symbol list), carry them over as these settings; don't weaken them. To change one limit in code: `dataclasses.replace(GuardConfig.from_env(), max_contracts_per_order=40)`.
+`PUBLIC_LIVE=1` (off by default), `PUBLIC_MAX_CONTRACTS` (20, summed over legs), `PUBLIC_MAX_BPR`, `PUBLIC_SYMBOL_ALLOWLIST`, `PUBLIC_0DTE_CUTOFF_ET` (15:45), `PUBLIC_MAX_ORDERS_PER_MIN` (10, placements and replaces), `PUBLIC_REPLACE_CANCEL_TIMEOUT_S` (10), `PUBLIC_AUDIT_LOG`. If the source bot had its own limits (max size, symbol list), carry them over as these settings; don't weaken them. If the source limits only dollars, keep that limit in the bot, and tell the user if the 20-contract default would refuse its usual size. Don't suggest a fixed symbol list for a bot that picks symbols from a screener. To change one limit in code: `dataclasses.replace(GuardConfig.from_env(), max_contracts_per_order=40)`.
 
 ## 8. Order-equivalence test template
 
@@ -231,3 +243,26 @@ Check on **every** order site, including closes and replacements: the full symbo
 - Test live-only behaviour with `GuardConfig(live=True)` on the mock client. Never set `PUBLIC_LIVE=1` to do it, even with a made-up key.
 
 Factor the bot so each order is built by a function the test can call without a network. That's also what makes the port readable.
+
+## 9. Driver script for order sites that a normal run doesn't reach
+
+Exits, rolls and reprices need an open position, and paused or scheduled entries need the right moment. Call the bot's own functions from a script and run `public-bot-migrate verify verify_orders.py`. It must use the bot's real builders and submit path, not copies.
+
+```python
+# verify_orders.py
+import my_bot_public as bot
+
+SITES = {                                   # one entry per row of the inventory
+    "entry": lambda: bot.open_spread("SPY", qty=2),
+    "profit target": lambda: bot.close_position(FAKE_POSITION, reason="target"),
+    "kill switch": lambda: bot.close_all(),
+}
+for name, run in SITES.items():
+    before = len(bot.guard.simulated_order_ids())
+    run()
+    if len(bot.guard.simulated_order_ids()) == before:
+        raise SystemExit(f"{name}: no order was built")
+```
+
+The mock account holds $300,000 in cash and 200 shares of SPY, and its price history is made up, so a signal may not fire by itself: pass the bot the signal instead of changing the strategy. Dry-run orders stay `NEW`. To test what happens after a fill, change the order's status on `MockPublicSdkClient` in a normal test.
+

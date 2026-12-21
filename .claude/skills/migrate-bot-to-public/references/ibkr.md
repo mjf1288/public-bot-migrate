@@ -143,6 +143,7 @@ Worked example: SPY bull put credit spread, 2026-12-18 expiry, sell 600P / buy 5
 | **Public** (both) | legs: `SPY261218P00600000` SELL OPEN ratio 1, `SPY261218P00595000` BUY OPEN ratio 1 | multi-leg LIMIT, quantity 3, net price **-1.50**, DAY |
 
 Other combo rules:
+- **A common bug:** `SELL` of a combo whose legs are already the trade the bot wants (short leg `SELL`, long leg `BUY`), with a positive price. IBKR reverses it into the opposite spread, which rarely fills. The conversion above reproduces that reversed order. If the strategy clearly means a credit spread, treat it as a fault in the source (SKILL.md step 2).
 - Per-leg pricing (`Order.orderComboLegs[i].price`) is only allowed for 2-leg NonGuaranteed combos. Combos with more than 2 legs must be priced as a whole and must not be NonGuaranteed [S5]. Public has only a net price, so sum the per-leg prices with signs as above and warn.
 - `smartComboRoutingParams=[TagValue("NonGuaranteed","1")]`: SMART may execute legs separately (legging risk) [S4]. Public has no such flag. Drop it and note it.
 - Stock+option combos (covered call / buy-write): allowed on Public if <=1 equity leg. The equity leg ratio is in shares per combo unit, e.g. 100 shares : 1 call. **[ORDER-CHANGING]** keep IBKR's ratios as-is (IBKR uses e.g. 100:1 for a buy-write; **unconfirmed** for every product, so verify with `comboLegsDescrip`).
