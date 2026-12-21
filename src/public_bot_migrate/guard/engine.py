@@ -23,7 +23,7 @@ import warnings as pywarnings
 from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
-from decimal import Decimal, InvalidOperation
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from types import SimpleNamespace
 from typing import Any, NoReturn
 from zoneinfo import ZoneInfo
@@ -32,6 +32,7 @@ from public_api_sdk import (
     CancelAndReplaceRequest,
     MultilegOrderRequest,
     OrderRequest,
+    OrderSide,
     OrderStatus,
     PreflightMultiLegRequest,
     PreflightRequest,
@@ -47,7 +48,7 @@ from public_bot_migrate.exceptions import (
 )
 from public_bot_migrate.guard.config import GuardConfig
 from public_bot_migrate.translate.public import TranslatedOrder
-from public_bot_migrate.translate.symbols import parse_option_symbol
+from public_bot_migrate.translate.symbols import multileg_instrument, parse_option_symbol
 
 _LOG = logging.getLogger(__name__)
 _NY_TZ = ZoneInfo("America/New_York")
@@ -245,9 +246,10 @@ class _ReplaceRegistry:
     ``consumed`` maps an original that a finished replace (atomic or cancel-then-place)
     replaced to its replacement's order_id: replacing is asynchronous at Public, so the
     original can still read NEW for a moment. ``unresolved`` maps the order_id of an atomic
-    replacement with no clear answer to its original. Dry-run and live keep separate entries,
-    because a dry-run replace leaves the real order working. Both are changed only under
-    ``lock``, which is never held across a broker call.
+    replacement with no clear answer to its original. ``applied`` maps the order_id of an
+    atomic replacement to the order that took its terms, when Public kept that order's id.
+    Dry-run and live keep separate entries, because a dry-run replace leaves the real order
+    working. All are changed only under ``lock``, which is never held across a broker call.
     """
 
     def __init__(self) -> None:
@@ -255,6 +257,7 @@ class _ReplaceRegistry:
         self.in_flight: dict[ReplaceKey, str] = {}
         self.consumed: dict[ReplaceKey, str] = {}
         self.unresolved: dict[str, str] = {}
+        self.applied: dict[tuple[bool, str], str] = {}
 
     def begin(self, key: ReplaceKey, replacement_id: str) -> tuple[str, str] | None:
         """Mark ``key`` as being replaced, or return (why, replacement order_id) when it is
@@ -276,6 +279,11 @@ class _ReplaceRegistry:
         """Record that a finished replace replaced ``key`` with ``replacement_id``."""
         with self.lock:
             self.consumed[key] = replacement_id
+
+    def apply(self, live: bool, replacement_id: str, order_id: str) -> None:
+        """Record that ``order_id`` took the terms of ``replacement_id`` and kept its own id."""
+        with self.lock:
+            self.applied[(live, replacement_id)] = order_id
 
     def end(self, key: ReplaceKey) -> None:
         """The replace of ``key`` finished, whatever its outcome."""
@@ -463,6 +471,15 @@ class ExecutionGuard:
                 "cancel-and-replace that got no clear answer. Submitting it as a new order could "
                 f"leave both working. Read both orders; if {original} is still "
                 f"{_REPLACEABLE_STATUS}, replace it again with a fresh order_id. Nothing was sent.",
+                order_id=translated.order_id,
+                translated=translated,
+            )
+        applied_to = self._replaces.applied.get((self._live, translated.order_id))
+        if applied_to is not None:
+            self._reject(
+                f"order_id {translated.order_id} was the replacement for order {applied_to}, which "
+                "took its terms and kept its own id. Submitting it would place a second order. "
+                f"Track order {applied_to}, or give a new order its own order_id. Nothing was sent.",
                 order_id=translated.order_id,
                 translated=translated,
             )
@@ -802,9 +819,8 @@ class ExecutionGuard:
     ) -> GuardResult:
         """Guarded replace for native publicdotcom-py scripts (Path B).
 
-        Give ``order_request`` a new order_id: the replacement is a new order under it in
-        both replace modes (Public treats a reused order_id as the same order), and the
-        result's ``order_id`` is that new id. Track the order by it afterwards.
+        Give ``order_request`` a new order_id. Afterwards track the order by the result's
+        ``order_id``, which is not always that new id (see ``replace_translated``).
         """
         return self.replace_translated(
             existing_order_id,
@@ -917,9 +933,10 @@ class ExecutionGuard:
         * an option order whose legs, sides and open/close are unchanged (only price,
           quantity, order type or expiration differ, and nothing the atomic request cannot
           carry, such as a bracket or margin flag, is set) uses Public's atomic
-          cancel-and-replace. Public gives the replacement a new order id (the request's
-          ``requestId``): the guard sends ``translated.order_id`` as that id, and the
-          original order ends as REPLACED;
+          cancel-and-replace, with ``translated.order_id`` as the request's ``requestId``.
+          On Public's staging the order keeps its own id and takes the new terms. Public's
+          API spec describes ``requestId`` as the id of a new order instead, so the guard
+          follows whichever id Public answers with;
         * a bracket's exit leg may only change its limit/stop price, atomically; a bracket
           entry cannot be replaced;
         * anything else (different legs, or any equity order, whose session and short-sale
@@ -927,8 +944,10 @@ class ExecutionGuard:
           original is cancelled with nothing filled, and only then places the new order,
           which must have a new order_id.
 
-        Either way the replacement lives under ``translated.order_id``, which must be unused,
-        and ``GuardResult.order_id`` is that id: track the order by it afterwards.
+        ``translated.order_id`` must be unused either way. ``GuardResult.order_id`` is the id
+        of the order that is working now: the original's id after an atomic replace that kept
+        it, else ``translated.order_id``. Always track the order by it, and never assume which
+        of the two it is.
 
         Once the cancel has been sent, any stop raises ReplaceIncompleteError, never
         GuardRejectedError (which always means nothing was sent).
@@ -937,14 +956,14 @@ class ExecutionGuard:
         a replace of an order that another call is still replacing is refused with
         GuardRejectedError before anything is sent, because two cancel-then-place replaces
         running at once could both place. So is a replace of an order that a finished replace
-        in this process already replaced; replace the replacement instead.
+        in this process moved to another id; replace that order instead.
 
-        An atomic replace is read back under the new id. When Public gives no clear answer and
-        the replacement cannot be found, ReplaceIncompleteError is raised. Do not submit the
-        replacement as a new order then: if the replace never arrived, the original is still
-        working and both could fill (the guard refuses it). Read both orders; if the original
-        is still NEW, replace it again with a fresh order_id. Public replaces an order at most
-        once, so that cannot leave two working.
+        An atomic replace is read back. When Public gives no clear answer and neither the
+        original on its new terms nor a new order can be found, ReplaceIncompleteError is
+        raised. Do not submit the replacement as a new order then: the original is probably
+        still working and both could fill (the guard refuses it). Read both orders; if the
+        original is still NEW, replace it again with a fresh order_id, which changes that same
+        order and cannot leave two working.
 
         Dry-run takes the same decisions and records the outcome in the simulated book
         without touching the broker.
@@ -980,7 +999,10 @@ class ExecutionGuard:
                 existing_order_id, translated, account_id=account_id,
                 raise_on_dry_run=raise_on_dry_run,
             )
-            self._replaces.consume(key, result.order_id)
+            if result.order_id == existing_order_id:
+                self._replaces.apply(self._live, translated.order_id, existing_order_id)
+            else:
+                self._replaces.consume(key, result.order_id)
             return result
         finally:
             self._replaces.end(key)
@@ -1018,8 +1040,8 @@ class ExecutionGuard:
                 translated=translated,
             )
         mode = self._replace_mode(existing_order_id, existing, translated)
-        # Both modes create a new order at Public under translated.order_id (an atomic
-        # replace sends it as requestId), so it must be unused either way.
+        # A cancel-then-place creates an order under translated.order_id, and an atomic replace
+        # sends it as requestId, so it must be unused either way.
         self._check_new_order_id(existing_order_id, translated, account_id, kwargs)
         new_id = translated.order_id
 
@@ -1036,6 +1058,8 @@ class ExecutionGuard:
                     mode=mode,
                 )
                 raise DryRunBlockedError(self._summarize_preflight(preflight_resp))
+            if mode == REPLACE_ATOMIC:
+                new_id = existing_order_id  # as on staging: the order keeps its id
             self._simulate_replace(
                 existing_order_id, existing, sim, translated, mode, account_id, existing_bracket
             )
@@ -1060,8 +1084,8 @@ class ExecutionGuard:
             )
 
         if mode == REPLACE_ATOMIC:
-            resp, extra = self._atomic_replace(
-                existing_order_id, translated, preflight_resp, kwargs
+            resp, new_id, extra = self._atomic_replace(
+                existing_order_id, existing, translated, preflight_resp, kwargs
             )
         else:
             cancel_sent_at = _wall_now()
@@ -1140,17 +1164,20 @@ class ExecutionGuard:
     def _atomic_replace(
         self,
         existing_order_id: str,
+        existing: Any,
         translated: TranslatedOrder,
         preflight_resp: Any,
         kwargs: dict[str, Any],
-    ) -> tuple[Any, tuple[str, ...]]:
-        """Send Public's atomic cancel-and-replace and read the replacement back.
+    ) -> tuple[Any, str, tuple[str, ...]]:
+        """Send Public's atomic cancel-and-replace and find the order that is working now.
 
-        Returns (response, warnings) when the replacement is at Public, or when Public
-        accepted the request and the replacement is only not visible yet. Re-raises a definite
-        refusal. Anything else is a ReplaceIncompleteError.
+        Returns (response, order_id, warnings). ``order_id`` is the original's id when Public
+        changed that order in place (what staging does), or the request's id when Public made a
+        new order (what the API spec describes). A definite refusal is re-raised. Anything that
+        cannot be told apart is a ReplaceIncompleteError.
         """
         new_id = translated.order_id
+        had_terms = _has_terms(existing, translated)  # read before the order can change
         resp: Any = None
         failure: Exception | None = None
         try:
@@ -1163,44 +1190,28 @@ class ExecutionGuard:
                 "live_replace_failed", existing_order_id, translated, preflight_resp, exc,
                 mode=REPLACE_ATOMIC,
             )
-        refused = failure is not None and _definitely_refused(failure)
-        if not refused:
-            # It may have reached Public: retry the brief 404 while looking for it.
-            self._remember_live_id(new_id, confirmed=False)
-        found, read_error = self._probe(new_id, kwargs)
-        if found is not None:
-            self._remember_live_id(new_id, confirmed=True)
-            status = _status_str(getattr(found, "status", "")) or "UNKNOWN"
-            if status in _DEAD_STATUSES:
-                raise ReplaceIncompleteError(
-                    existing_order_id,
-                    f"Public has the replacement {new_id}, but its status is {status} with "
-                    f"{_filled(found)} filled. Read both orders before acting.",
-                    failure,
-                    replacement_order_id=new_id,
-                ) from failure
-            if failure is None:
-                return resp, ()
-            # The answer was an error, but the replace went through.
-            warning = (
-                f"The cancel-and-replace of order {existing_order_id} raised "
-                f"{type(failure).__name__} ({failure}), but Public has the replacement {new_id} "
-                f"(status {status})."
-            )
-            pywarnings.warn(warning, RuntimeWarning, stacklevel=5)
-            return resp, (warning,)
 
         if failure is None:
-            answered = getattr(resp, "order_id", None)
-            if answered and str(answered) not in (new_id, existing_order_id):
-                # Public replaces an order once: a repeat answers with the earlier replacement.
+            answered = str(getattr(resp, "order_id", None) or existing_order_id)
+            if answered == existing_order_id:
+                kept = self._replaced_in_place(existing_order_id, translated, kwargs)
+                if kept is not None:
+                    return resp, existing_order_id, kept
+                # The original reads REPLACED, so a new order took over: find it below.
+            elif answered != new_id:
                 raise ReplaceIncompleteError(
                     existing_order_id,
-                    f"Public answered with order {answered}, not the requested replacement "
-                    f"{new_id}: order {existing_order_id} was probably already replaced by "
-                    f"{answered}. Read order {answered} before acting.",
-                    replacement_order_id=str(answered),
+                    f"Public answered with order {answered}, which is neither order "
+                    f"{existing_order_id} nor the requested replacement {new_id}. Read order "
+                    f"{answered} before acting.",
+                    replacement_order_id=answered,
                 )
+            self._remember_live_id(new_id, confirmed=False)
+            found, read_error = self._probe(new_id, kwargs)
+            if found is not None:
+                self._remember_live_id(new_id, confirmed=True)
+                self._require_not_dead(existing_order_id, new_id, found, None)
+                return resp, new_id, ()
             reason = (
                 f"reading it failed ({type(read_error).__name__}: {read_error})"
                 if read_error is not None
@@ -1211,29 +1222,107 @@ class ExecutionGuard:
                 f"{new_id} is not confirmed: {reason}. Poll order {new_id} before acting."
             )
             pywarnings.warn(warning, RuntimeWarning, stacklevel=5)
-            return resp, (warning,)
+            return resp, new_id, (warning,)
 
-        if refused and read_error is None:
-            # A 4xx can answer a retry of a request that Public already accepted (the SDK
-            # retries 5xx and 429). The original tells.
-            original, read_error = self._probe(existing_order_id, kwargs)
-            if read_error is None and _status_str(getattr(original, "status", "")) not in (
-                "REPLACED",
-                "PENDING_REPLACE",
-            ):
-                assert failure is not None
-                raise failure
+        # An error. The replace may have gone through all the same: a request can be answered
+        # late, and the SDK retries 5xx and 429, so a 4xx can answer a repeat of a request that
+        # Public already accepted. Look at the original first, then for a new order.
+        refused = _definitely_refused(failure)
+        original, original_error = self._probe(existing_order_id, kwargs)
+        status = _status_str(getattr(original, "status", ""))
+        if (
+            original is not None
+            and status not in ("REPLACED", "PENDING_REPLACE")
+            and _has_terms(original, translated)
+            and not had_terms
+        ):
+            self._require_not_dead(existing_order_id, existing_order_id, original, failure)
+            warning = (
+                f"The cancel-and-replace of order {existing_order_id} raised "
+                f"{type(failure).__name__} ({failure}), but Public shows the order on its new "
+                f"terms (status {status})."
+            )
+            pywarnings.warn(warning, RuntimeWarning, stacklevel=5)
+            return resp, existing_order_id, (warning,)
+        if not refused:
+            # It may have reached Public: retry the brief 404 while looking for it.
+            self._remember_live_id(new_id, confirmed=False)
+        found, read_error = self._probe(new_id, kwargs)
+        if found is not None:
+            self._remember_live_id(new_id, confirmed=True)
+            self._require_not_dead(existing_order_id, new_id, found, failure)
+            warning = (
+                f"The cancel-and-replace of order {existing_order_id} raised "
+                f"{type(failure).__name__} ({failure}), but Public has the replacement {new_id} "
+                f"(status {_status_str(getattr(found, 'status', '')) or 'UNKNOWN'})."
+            )
+            pywarnings.warn(warning, RuntimeWarning, stacklevel=5)
+            return resp, new_id, (warning,)
+        if (
+            refused
+            and read_error is None
+            and original_error is None
+            and status not in ("REPLACED", "PENDING_REPLACE")
+        ):
+            raise failure
         self._remember_live_id(new_id, confirmed=False)
         self._replaces.unresolved[new_id] = existing_order_id
         raise ReplaceIncompleteError(
             existing_order_id,
             f"the cancel-and-replace request got no clear answer ({type(failure).__name__}: "
-            f"{failure}), so order {existing_order_id} may or may not have been replaced by "
-            f"{new_id}. Read both orders. Do not submit {new_id} as a new order: the original may "
-            f"still be working. If it is still {_REPLACEABLE_STATUS}, replace it again with a "
-            "fresh order_id.",
+            f"{failure}), so order {existing_order_id} may still be on its old terms, may take the "
+            f"new ones shortly, or may have been replaced by {new_id}. Read both orders. Do not "
+            f"submit {new_id} as a new order: the original may still be working. If the original "
+            f"is still {_REPLACEABLE_STATUS}, replace it again with a fresh order_id.",
             failure,
             replacement_order_id=new_id,
+        ) from failure
+
+    def _replaced_in_place(
+        self, order_id: str, translated: TranslatedOrder, kwargs: dict[str, Any]
+    ) -> tuple[str, ...] | None:
+        """Wait briefly for an accepted replace to show on the order that kept its id.
+
+        Returns the warnings to report, or None when the order reads REPLACED (another order
+        took over). Raises ReplaceIncompleteError when the order died."""
+        deadline = time.monotonic() + _READ_AFTER_PLACE_RETRY_S
+        while True:
+            order, error = self._probe(order_id, kwargs)
+            status = _status_str(getattr(order, "status", ""))
+            if status == "REPLACED":
+                return None
+            if order is not None:
+                self._require_not_dead(order_id, order_id, order, None)
+                if status != "PENDING_REPLACE" and _has_terms(order, translated):
+                    return ()
+            if status == "FILLED" or time.monotonic() >= deadline:
+                break
+            self._sleep(_POLL_S)
+        if order is None:
+            why = f"it cannot be read ({type(error).__name__})" if error else "Public returns 404"
+        else:
+            why = f"it still shows its old terms (status {status})"
+        warning = (
+            f"Public accepted the replace of order {order_id}, but the change is not confirmed: "
+            f"{why}. Poll order {order_id} before acting."
+        )
+        pywarnings.warn(warning, RuntimeWarning, stacklevel=6)
+        return (warning,)
+
+    @staticmethod
+    def _require_not_dead(
+        original_id: str, order_id: str, order: Any, failure: Exception | None
+    ) -> None:
+        """Raise ReplaceIncompleteError when the order a replace led to is already dead."""
+        status = _status_str(getattr(order, "status", ""))
+        if status not in _DEAD_STATUSES:
+            return
+        raise ReplaceIncompleteError(
+            original_id,
+            f"after the replace, order {order_id} is {status} with {_filled(order)} filled. "
+            f"Read order {order_id} before acting.",
+            failure,
+            replacement_order_id=order_id,
         ) from failure
 
     def _place_after_cancel(
@@ -1358,13 +1447,14 @@ class ExecutionGuard:
         account_id: str | None,
         kwargs: dict[str, Any],
     ) -> None:
-        """A replacement (atomic or cancel-then-place) must not reuse an order_id: Public
-        treats a reused order_id as that order, so no new order would be created."""
+        """A replacement (atomic or cancel-then-place) must not reuse an id: Public treats a
+        reused order_id as that order, and refuses a reused requestId with other terms."""
         new_id = translated.order_id
         reused = (
             new_id == existing_order_id
             or self._lookup(new_id, account_id) is not None
             or new_id in self._recent_live_ids
+            or (self._live, new_id) in self._replaces.applied
         )
         if not reused:
             try:
@@ -1444,21 +1534,33 @@ class ExecutionGuard:
         account_id: str | None,
         existing_bracket: str | None,
     ) -> None:
-        # As at Public: the original ends (REPLACED after an atomic replace, CANCELLED after a
-        # cancel-then-place) and the replacement is a new order under translated.order_id.
-        # An atomic replace of a bracket exit leg keeps the bracket link.
-        atomic = mode == REPLACE_ATOMIC
-        end_status = "REPLACED" if atomic else "CANCELLED"
+        # As on staging: an atomic replace changes the order in place, keeping its id, creation
+        # time and bracket link. A cancel-then-place ends the original as CANCELLED and creates
+        # an order under translated.order_id.
         now = self.now()
+        if mode == REPLACE_ATOMIC:
+            if sim is not None:
+                with self._book_lock:
+                    sim.translated, sim.shadow_of = translated, None
+            else:
+                self._simulate(
+                    existing_id,
+                    translated,
+                    created_at=getattr(existing, "created_at", None),
+                    account_id=account_id,
+                    at_broker=True,
+                    bracket_id=existing_bracket,
+                )
+            return
         if sim is not None:
             with self._book_lock:
-                sim.status = end_status
+                sim.status = "CANCELLED"
                 sim.replaced_by = translated.order_id
                 sim.closed_at = now
         else:
             self._book_put(_book_key(existing_id, account_id), SimulatedOrder(
                 order_id=existing_id,
-                status=end_status,
+                status="CANCELLED",
                 created_at=_utc_or_none(getattr(existing, "created_at", None)) or now,
                 shadow_of=existing,
                 replaced_by=translated.order_id,
@@ -1471,7 +1573,6 @@ class ExecutionGuard:
             translated.order_id,
             translated,
             account_id=sim.account_id if sim else account_id,
-            bracket_id=existing_bracket if atomic else None,
         )
 
     def _await_cancel(
@@ -2042,12 +2143,9 @@ def _sim_view(sim: SimulatedOrder) -> Any:
         req = sim.translated.order_request
         if isinstance(req, MultilegOrderRequest):
             view.update(
-                # Shaped like the mock SDK's multi-leg orders (the instrument is the first leg).
-                instrument=SimpleNamespace(
-                    symbol=req.legs[0].instrument.symbol, type="MULTI_LEG_INSTRUMENT"
-                ),
+                instrument=multileg_instrument(req.legs),
                 type=req.type,
-                side="MULTI",
+                side=OrderSide.BUY,  # Public reports BUY for credits and debits alike
                 quantity=Decimal(req.quantity),
                 limit_price=req.limit_price,
                 legs=req.legs,
@@ -2241,12 +2339,32 @@ def _bracket_leg_difference(existing: Any, translated: TranslatedOrder) -> str |
     return None
 
 
+def _cents(value: Any) -> Decimal | None:
+    """A price as the SDK sends it: rounded to cents, or None."""
+    norm = None if value is None else Decimal(str(value))
+    return None if norm is None else norm.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+
+
+def _has_terms(order: Any, translated: TranslatedOrder) -> bool:
+    """True when ``order`` (as Public reports it) is on the terms an atomic replace can change:
+    type, quantity, limit price, stop price and expiration."""
+    req = translated.order_request
+    order_type = req.type if isinstance(req, MultilegOrderRequest) else req.order_type
+    return (
+        _status_str(getattr(order, "type", "")) == _status_str(order_type)
+        and _norm(getattr(order, "quantity", None)) == _norm(req.quantity)
+        and _cents(getattr(order, "limit_price", None)) == _cents(req.limit_price)
+        and _cents(getattr(order, "stop_price", None)) == _cents(getattr(req, "stop_price", None))
+        and _same_expiration(getattr(order, "expiration", None), req.expiration)
+    )
+
+
 def _replace_request(existing_order_id: str, translated: TranslatedOrder) -> CancelAndReplaceRequest:
     req = translated.order_request
     if isinstance(req, MultilegOrderRequest):
         return CancelAndReplaceRequest(
             order_id=existing_order_id,
-            request_id=translated.order_id,  # Public's id for the replacement order
+            request_id=translated.order_id,
             order_type=req.type,
             expiration=req.expiration,
             quantity=Decimal(req.quantity),
@@ -2254,7 +2372,7 @@ def _replace_request(existing_order_id: str, translated: TranslatedOrder) -> Can
         )
     return CancelAndReplaceRequest(
         order_id=existing_order_id,
-        request_id=translated.order_id,  # Public's id for the replacement order
+        request_id=translated.order_id,
         order_type=req.order_type,
         expiration=req.expiration,
         quantity=req.quantity,

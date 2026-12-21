@@ -183,15 +183,14 @@ def test_bracket_exit_leg_price_change_is_atomic_even_for_equity(live: bool) -> 
         qty="10", limit=None, stop="232.00",
     )
     res = g.replace_native_order(oid, new_order, new_pre)
-    # Atomic, but Public's replacement is a new order under the new order_id (requestId).
     assert res.replace_mode == "atomic"
-    assert res.order_id == new_order.order_id and res.order_id != oid
+    assert res.order_id == oid
     assert sdk.cancelled_order_ids == []
     assert len(sdk.replace_requests) == (1 if live else 0)
     if live:
         assert sdk.replace_requests[-1].request_id == new_order.order_id
-    assert g.get_order(oid).status == OrderStatus.REPLACED
     replacement = g.get_order(res.order_id)
+    assert replacement.status == OrderStatus.NEW
     assert replacement.stop_price == Decimal("232.00")
     assert replacement.bracket_id == "22222222-2222-4222-8222-222222222222"
 
@@ -452,9 +451,7 @@ def test_bracket_exit_leg_stays_a_bracket_leg_after_a_price_replace(live: bool) 
     stop = {"kind": InstrumentType.EQUITY, "side": OrderSide.SELL, "order_type": OrderType.STOP,
             "limit": None}
     new_id = g.replace_native_order(oid, *_single("AAPL", qty="10", stop="232.00", **stop)).order_id
-    assert new_id != oid
-    # The replacement (new id) is still an exit leg of the bracket, so a quantity change on it
-    # is refused just as it was on the original.
+    # It is still an exit leg of the bracket, so a quantity change is still refused.
     with pytest.raises(GuardRejectedError, match="changes the quantity"):
         g.replace_native_order(new_id, *_single("AAPL", qty="20", stop="232.00", **stop))
     assert sdk.cancelled_order_ids == [] and len(sdk.replace_requests) == (1 if live else 0)
@@ -475,15 +472,12 @@ def test_path_a_bracket_exit_leg_price_change_is_atomic(live: bool) -> None:
     assert spec.build()["session"] == "NORMAL"  # schwab-py always sets one
     new_id = Utils.extract_order_id(c.replace_order(ACCT, oid, spec))
     assert c._last_guard_result.replace_mode == "atomic"
-    # The replacement is a new order (as at Schwab and Public); the original reads REPLACED.
-    assert new_id and new_id != oid
-    assert c.get_order(oid, ACCT).json()["status"] == "REPLACED"
+    assert new_id == oid
     back = c.get_order(new_id, ACCT).json()
     assert back["stopPrice"] == 232.0 and back["orderId"] == new_id
     assert back["status"] == "WORKING"
     if live:
         assert sdk.replace_requests[-1].stop_price == Decimal("232.00")
-        assert sdk.replace_requests[-1].request_id == new_id
 
     spec_ext = equity_sell_market("AAPL", 10).set_order_type(SchwabOrderType.STOP).set_stop_price(
         "233.00").set_session(__import__("schwab").orders.common.Session.SEAMLESS)

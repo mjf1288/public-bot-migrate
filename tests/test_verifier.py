@@ -49,19 +49,15 @@ def test_repricing_bot_passes_with_zero_writes(tmp_path: Path) -> None:
         oid = Utils.extract_order_id(c.place_order(acct, {SPREAD.format(credit="0.25")}))
         assert c.get_order(oid, acct).json()["status"] == "WORKING"
         new = Utils.extract_order_id(c.replace_order(acct, oid, {SPREAD.format(credit="0.22")}))
-        # A price-only replace is atomic, but the replacement is a new order with a new id
-        # (as at Public and Schwab); the original reads back REPLACED.
-        assert new and new != oid
-        assert c.get_order(oid, acct).json()["status"] == "REPLACED"
+        # A price-only replace is atomic: the order keeps its id and takes the new price.
+        assert new == oid and c.get_order(oid, acct).json()["price"] == 0.22
         assert c.get_order(new, acct).json()["status"] == "WORKING"
         c.cancel_order(new, acct)
         assert c.get_order(new, acct).json()["status"] == "CANCELED"
-        assert c.get_order(oid, acct).json()["status"] == "REPLACED"
         """,
     )
     assert res.passed, res.error
-    # Two simulated orders: the REPLACED original and its replacement.
-    assert (res.broker_write_count, res.preflight_count, res.simulated_order_count) == (0, 2, 2)
+    assert (res.broker_write_count, res.preflight_count, res.simulated_order_count) == (0, 2, 1)
 
 
 NATIVE_BOT = """

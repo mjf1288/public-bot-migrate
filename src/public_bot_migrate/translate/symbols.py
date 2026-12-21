@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import datetime as dt
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
+from types import SimpleNamespace
+from typing import Any
 
 from public_api_sdk import InstrumentType
 
@@ -126,6 +129,20 @@ def to_public_option_symbol(symbol: str, *, remap_pm_settled: bool = True) -> st
 def to_schwab_option_symbol(symbol: str) -> str:
     """Convert a Public or TDA option symbol into Schwab's 21-char space-padded OSI."""
     return parse_option_symbol(symbol).to_schwab_osi()
+
+
+def multileg_instrument(legs: Sequence[Any]) -> SimpleNamespace:
+    """The instrument Public reports on a multi-leg order: its underlying, with "-INDEX" added
+    for an index (SPXW legs read back as "SPX-INDEX")."""
+    symbols = [str(leg.instrument.symbol) for leg in legs]
+    parsed = next((parse_option_symbol(s) for s in symbols if is_option_symbol(s)), None)
+    if parsed is None:
+        name = symbols[0]
+    else:
+        name = parsed.base_underlying
+        if name in PUBLIC_INDEX_SYMBOLS:
+            name += "-INDEX"
+    return SimpleNamespace(symbol=name, type="MULTI_LEG_INSTRUMENT")
 
 
 def normalize_underlying(symbol: str) -> tuple[str, InstrumentType]:

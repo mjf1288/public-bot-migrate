@@ -1,4 +1,8 @@
-"""Atomic cancel-and-replace: new ids, unclear answers, and never two working orders."""
+"""Atomic cancel-and-replace: which id is working, unclear answers, never two working orders.
+
+On Public's staging the order keeps its id. Public's API spec says the replacement is a new
+order under ``requestId``. The guard has to be right in both cases, so both are tested:
+``_Kept`` acts like staging, ``_Sdk`` like the spec."""
 
 import uuid
 from decimal import Decimal
@@ -56,7 +60,7 @@ class _Sdk(MockPublicSdkClient):
     answer: str | None = None
 
     def __init__(self) -> None:
-        super().__init__()
+        super().__init__(replace_creates_order=True)
         self.hidden: set[str] = set()
         self.unreadable: set[str] = set()
 
@@ -180,18 +184,16 @@ def test_refusal_that_cannot_be_checked_is_not_reported_as_a_refusal() -> None:
         g.replace_native_order(oid, *_order("1.10"))
 
 
-@pytest.mark.parametrize("live", [False, True])
-def test_original_that_still_reads_new_after_a_replace_is_not_replaced_twice(live: bool) -> None:
+def test_original_that_still_reads_new_after_a_replace_is_not_replaced_twice() -> None:
     sdk = _Sdk()
-    g, oid = _placed(sdk, live=live)
+    g, oid = _placed(sdk)
     first = g.replace_native_order(oid, *_order("1.10")).order_id
-    if live:
-        sdk._orders_by_id[oid].status = OrderStatus.NEW  # Public's replace is asynchronous
+    sdk._orders_by_id[oid].status = OrderStatus.NEW  # Public's replace is asynchronous
     sent = len(sdk.replace_requests)
     with pytest.raises(GuardRejectedError, match=f"already replaced by order {first}"):
-        _guard(sdk, live=live).replace_native_order(oid, *_order("1.20"))
+        _guard(sdk).replace_native_order(oid, *_order("1.20"))
     assert (len(sdk.replace_requests), sdk.cancelled_order_ids) == (sent, [])
-    assert g.replace_native_order(first, *_order("1.20")).submitted is live
+    assert g.replace_native_order(first, *_order("1.20")).submitted
 
 
 def test_answer_naming_another_order_reports_the_earlier_replacement() -> None:
@@ -200,7 +202,7 @@ def test_answer_naming_another_order_reports_the_earlier_replacement() -> None:
     sdk.answer = "99999999-9999-4999-8999-999999999999"
     new = _order("1.10")
     sdk.hidden.add(new[0].order_id)
-    with pytest.raises(ReplaceIncompleteError, match="already replaced by") as err:
+    with pytest.raises(ReplaceIncompleteError, match="which is neither order") as err:
         g.replace_native_order(oid, *new)
     assert err.value.replacement_order_id == sdk.answer
 
@@ -260,3 +262,173 @@ def test_mock_replacement_starts_unfilled() -> None:
         limit_price=Decimal("1.10"), stop_price=None, expiration=None,
     ))
     assert sdk.get_order(new_id).filled_quantity == Decimal("0")
+
+
+# --- The order keeps its id, as on Public's staging ---
+
+
+class _Kept(_Sdk):
+    """``stale`` reads show the order as it was before the replace that many times."""
+
+    stale = 0
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.replace_creates_order = False
+        self._before: Any = None
+
+    def cancel_and_replace_order(self, request: Any, account_id: str | None = None) -> Any:
+        self._before = SimpleNamespace(**vars(self._orders_by_id[request.order_id]))
+        return super().cancel_and_replace_order(request, account_id)
+
+    def get_order(self, order_id: str, account_id: str | None = None) -> Any:
+        order = super().get_order(order_id, account_id)
+        if self._before is not None and self.stale > 0 and order_id == self._before.order_id:
+            self.stale -= 1
+            return self._before
+        return order
+
+
+@pytest.mark.parametrize("live", [False, True])
+def test_price_walk_follows_the_id_that_public_kept(live: bool) -> None:
+    sdk = _Kept()
+    g, oid = _placed(sdk, live=live)
+    tracked = oid
+    for price in ("1.05", "1.10", "1.15"):
+        res = g.replace_native_order(tracked, *_order(price))
+        assert (res.order_id, res.submitted, res.warnings) == (oid, live, ())
+        tracked = res.order_id
+        assert g.get_order(tracked).limit_price == Decimal(price)
+    g.cancel_order(tracked)
+    assert g.get_order(tracked).status == OrderStatus.CANCELLED
+    assert sdk.broker_write_count == (5 if live else 0) and _working(sdk) == []
+
+
+def test_replace_of_a_real_order_in_dry_run_leaves_it_alone_and_keeps_its_id() -> None:
+    sdk = _Kept()
+    _, oid = _placed(sdk)
+    dry = _guard(sdk, live=False)
+    assert dry.replace_native_order(oid, *_order("1.10")).order_id == oid
+    assert dry.get_order(oid).limit_price == Decimal("1.10")
+    assert sdk.get_order(oid).limit_price == Decimal("1.00") and sdk.replace_requests == []
+
+
+def test_replace_that_shows_a_moment_later_is_waited_for(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("public_bot_migrate.guard.engine._READ_AFTER_PLACE_RETRY_S", 5.0)
+    sdk = _Kept()
+    g, oid = _placed(sdk)
+    sdk.stale = 4  # the first read is the guard's check before the replace
+    res = g.replace_native_order(oid, *_order("1.10"))
+    assert (res.order_id, res.warnings, sdk.stale) == (oid, (), 0)
+
+
+@pytest.mark.parametrize("problem", ["old terms", "unreadable"])
+def test_accepted_replace_that_does_not_show_is_returned_with_a_warning(problem: str) -> None:
+    sdk = _Kept()
+    g, oid = _placed(sdk)
+    real = sdk.cancel_and_replace_order
+
+    def accept(request: Any, account_id: str | None = None) -> Any:
+        resp = real(request, account_id)
+        if problem == "unreadable":
+            sdk.unreadable.add(oid)
+        else:
+            sdk.stale = 99
+        return resp
+
+    sdk.cancel_and_replace_order = accept  # type: ignore[method-assign]
+    with pytest.warns(RuntimeWarning, match="change is not confirmed"):
+        res = g.replace_native_order(oid, *_order("1.10"))
+    assert (res.submitted, res.order_id) == (True, oid) and res.warnings
+
+
+@pytest.mark.parametrize("exc", [*UNCLEAR, ApiValidationError("bad", 400, {})])
+def test_error_after_the_order_took_its_new_terms_is_reported_as_done(exc: Exception) -> None:
+    sdk = _Kept()
+    g, oid = _placed(sdk)
+    sdk.fail, sdk.applied = exc, True
+    with pytest.warns(RuntimeWarning, match="on its new terms"):
+        res = g.replace_native_order(oid, *_order("1.10"))
+    assert (res.submitted, res.order_id) == (True, oid)
+
+
+@pytest.mark.parametrize("exc", UNCLEAR)
+def test_lost_replace_can_be_sent_again_but_never_as_a_new_order(exc: Exception) -> None:
+    sdk = _Kept()
+    g, oid = _placed(sdk)
+    lost = _order("1.10")
+    sdk.fail = exc
+    with pytest.raises(ReplaceIncompleteError, match="no clear answer"):
+        g.replace_native_order(oid, *lost)
+    sdk.fail = None
+    with pytest.raises(GuardRejectedError, match="could leave both working"):
+        g.submit_native_order(*lost)
+    assert g.replace_native_order(oid, *_order("1.10")).order_id == oid
+    assert _working(sdk) == [oid] and sdk.get_order(oid).limit_price == Decimal("1.10")
+
+
+def test_refusal_leaves_the_order_as_it_was_and_replaceable() -> None:
+    # Staging refuses to move one exit of a bracket that has two (400, code 101 or 157).
+    sdk = _Kept()
+    g, oid = _placed(sdk)
+    sdk.fail = ApiValidationError("You have an active pending order", 400, {"code": 101})
+    with pytest.raises(ApiValidationError, match="active pending order"):
+        g.replace_native_order(oid, *_order("1.10"))
+    sdk.fail = None
+    assert g.replace_native_order(oid, *_order("1.20")).order_id == oid
+
+
+@pytest.mark.parametrize("live", [False, True])
+def test_applied_replacement_cannot_be_submitted_or_used_again(live: bool) -> None:
+    sdk = _Kept()
+    g, oid = _placed(sdk, live=live)
+    new = _order("1.10")
+    g.replace_native_order(oid, *new)
+    for guard in (g, _guard(sdk, live=live)):
+        with pytest.raises(GuardRejectedError, match="would place a second order"):
+            guard.submit_native_order(*new)
+        with pytest.raises(GuardRejectedError, match="Give the replacement a new order_id"):
+            guard.replace_native_order(oid, *new)
+    assert _working(sdk) == ([oid] if live else [])
+
+
+@pytest.mark.parametrize("status", [OrderStatus.CANCELLED, OrderStatus.REJECTED])
+def test_order_that_died_after_the_replace_is_not_reported_as_done(status: Any) -> None:
+    sdk = _Kept()
+    g, oid = _placed(sdk)
+    real = sdk.cancel_and_replace_order
+
+    def die(request: Any, account_id: str | None = None) -> Any:
+        resp = real(request, account_id)
+        sdk._orders_by_id[oid].status = status
+        return resp
+
+    sdk.cancel_and_replace_order = die  # type: ignore[method-assign]
+    with pytest.raises(ReplaceIncompleteError, match=status.value) as err:
+        g.replace_native_order(oid, *_order("1.10"))
+    assert err.value.replacement_order_id == oid
+
+
+def test_original_id_in_the_answer_but_replaced_status_leads_to_the_new_order() -> None:
+    sdk = _Sdk()  # makes a new order, but answers with the original's id
+    g, oid = _placed(sdk)
+    sdk.answer = oid
+    new = _order("1.10")
+    assert g.replace_native_order(oid, *new).order_id == new[0].order_id
+
+
+def test_mock_refuses_a_request_id_reused_with_other_terms() -> None:
+    sdk = MockPublicSdkClient()
+    _, oid = _placed(sdk)
+    rid = str(uuid.uuid4())
+
+    def send(price: str) -> Any:
+        return sdk.cancel_and_replace_order(SimpleNamespace(
+            order_id=oid, request_id=rid, order_type=OrderType.LIMIT, quantity=Decimal("1"),
+            limit_price=Decimal(price), stop_price=None, expiration=None,
+        ))
+
+    assert send("1.10").order_id == send("1.10").order_id == oid
+    with pytest.raises(ApiValidationError, match="already in use"):
+        send("1.20")
+    assert sdk.get_order(oid).limit_price == Decimal("1.10")
