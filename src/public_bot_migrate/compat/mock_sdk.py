@@ -60,7 +60,12 @@ from public_api_sdk.models.portfolio import (
 )
 
 from public_bot_migrate.exceptions import MigrationError
-from public_bot_migrate.translate.symbols import multileg_instrument, parse_option_symbol
+from public_bot_migrate.translate.symbols import (
+    multileg_instrument,
+    order_symbols,
+    parse_option_symbol,
+    reported_expiration,
+)
 
 _RESPONSE_SESSIONS = {
     "CORE": "REGULAR",
@@ -497,7 +502,7 @@ class MockPublicSdkClient:
             filled_quantity=Decimal("0"),
             limit_price=request.limit_price,
             stop_price=request.stop_price,
-            expiration=request.expiration,
+            expiration=reported_expiration(request.expiration, order_symbols(request), created),
             average_price=None,
             open_close_indicator=open_close,
             # Responses use OrderMarketSession: CORE reads back REGULAR, EXTENDED REST_OF_DAY.
@@ -523,9 +528,9 @@ class MockPublicSdkClient:
             bracket_id=None,
             created_at=created,
             last_modified=created,
-            expiration=request.expiration,
+            expiration=reported_expiration(request.expiration, order_symbols(request), created),
             stop_price=None,
-            equity_market_session=None,
+            equity_market_session="REGULAR",
             instrument=multileg_instrument(request.legs),
             type=request.type,
             side=OrderSide.BUY,  # Public reports BUY for credits and debits alike
@@ -645,13 +650,17 @@ class MockPublicSdkClient:
         if order.status not in _REPLACEABLE:
             message = f"Order is {_enum_value(order.status)} and cannot be replaced"
             raise ApiValidationError(message, 400, {"message": message})
+        # A copy, so an order that the bot read before the replace keeps showing the old terms.
+        order = self._orders_by_id[request.order_id] = SimpleNamespace(**vars(order))
         order.type = request.order_type
         if request.quantity is not None:
             order.quantity = request.quantity
         order.limit_price = request.limit_price
         order.stop_price = getattr(request, "stop_price", None)
         if getattr(request, "expiration", None) is not None:
-            order.expiration = request.expiration
+            order.expiration = reported_expiration(
+                request.expiration, order_symbols(order), _now()
+            )
         order.replaced_at = order.last_modified = _now()
         return SimpleNamespace(order_id=request.order_id)
 

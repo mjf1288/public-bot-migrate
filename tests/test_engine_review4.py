@@ -702,9 +702,10 @@ def test_dry_run_equity_view_reports_the_session_like_public(
         assert real.equity_market_session == view.equity_market_session
 
 
-def test_dry_run_option_view_reports_no_session() -> None:
+def test_dry_run_option_view_reports_the_regular_session() -> None:
     g = _guard(MockPublicSdkClient(), live=False)
-    assert g.get_order(g.submit_native_order(*_single()).order_id).equity_market_session is None
+    view = g.get_order(g.submit_native_order(*_single()).order_id)
+    assert view.equity_market_session == OrderMarketSession.REGULAR
 
 
 def _enum_str(value: Any) -> str:
