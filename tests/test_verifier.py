@@ -138,7 +138,7 @@ def test_sys_exit_codes(tmp_path: Path, code: str, passed: bool) -> None:
 
 
 def test_cli_prints_verdict_and_exit_code(tmp_path: Path) -> None:
-    ok = _bot(tmp_path, "print('hello')\n", "ok.py")
+    ok = _bot(tmp_path, NATIVE_BOT.format(config="GuardConfig()"), "ok.py")
     bad = _bot(tmp_path, DIRECT_CANCEL, "bad.py")
     run = [sys.executable, "-m", "public_bot_migrate.cli.main", "verify"]
     p_ok = subprocess.run([*run, str(ok)], capture_output=True, text=True, timeout=120)

@@ -54,6 +54,29 @@ class GuardRejectedError(MigrationError):
         return (type(self), (self.reason, self.details))
 
 
+class GuardRateLimitError(GuardRejectedError):
+    """The guard's own orders-per-minute limit was reached. Nothing was sent.
+
+    The limit also covers closing orders, because it stops runaway loops. A bot that must get
+    out waits ``retry_after_s`` seconds and submits again.
+    """
+
+    def __init__(
+        self, reason: str, details: dict[str, object] | None = None, *, retry_after_s: float = 60.0
+    ) -> None:
+        super().__init__(reason, details)
+        self.retry_after_s = retry_after_s
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        return (_rate_limit_error, (self.reason, self.details, self.retry_after_s))
+
+
+def _rate_limit_error(
+    reason: str, details: dict[str, object], retry_after_s: float
+) -> GuardRateLimitError:
+    return GuardRateLimitError(reason, details, retry_after_s=retry_after_s)
+
+
 class ReplaceIncompleteError(MigrationError):
     """A replace stopped after the cancel (or atomic cancel-and-replace) of the original
     order was sent to the broker.

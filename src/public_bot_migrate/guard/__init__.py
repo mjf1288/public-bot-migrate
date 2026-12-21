@@ -2,6 +2,7 @@
 
 from public_bot_migrate.exceptions import (
     DryRunBlockedError,
+    GuardRateLimitError,
     GuardRejectedError,
     PlacementUncertainError,
     ReplaceIncompleteError,
@@ -13,6 +14,7 @@ __all__ = [
     "DryRunBlockedError",
     "ExecutionGuard",
     "GuardConfig",
+    "GuardRateLimitError",
     "GuardRejectedError",
     "GuardResult",
     "PlacementUncertainError",

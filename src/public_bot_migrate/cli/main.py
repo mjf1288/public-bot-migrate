@@ -86,7 +86,8 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "verify":
         res = _run_verify(args)
-        status = "PASS" if res.passed else "FAIL"
+        no_orders = res.passed and not res.reached_an_order
+        status = "NO ORDERS" if no_orders else "PASS" if res.passed else "FAIL"
         print(
             f"[{status}] {res.script} (mode={res.mode}, "
             f"preflights={res.preflight_count}, simulated_orders={res.simulated_order_count}, "
@@ -94,6 +95,14 @@ def main(argv: list[str] | None = None) -> int:
         )
         if res.error:
             print(f"  Error: {res.error}", file=sys.stderr)
+        if no_orders:
+            print(
+                "  The bot ran cleanly but built no order, so nothing about its orders was "
+                "checked. Look for a closed market, a paused strategy, a caught exception or "
+                "missing data, or call its order functions from a small script and verify that.",
+                file=sys.stderr,
+            )
+            return 3
         return 0 if res.passed else 1
 
     if args.command == "run":

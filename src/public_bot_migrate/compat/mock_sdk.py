@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import math
 import uuid
 from dataclasses import dataclass, field
 from decimal import Decimal
@@ -92,6 +93,29 @@ def _new_york_today() -> dt.date:
 
 def _now() -> dt.datetime:
     return dt.datetime.now(dt.timezone.utc)
+
+
+_PRICES = {
+    "SPY": Decimal("716.00"),
+    "SPX": Decimal("7160.00"),
+    "XSP": Decimal("716.00"),
+    "AAPL": Decimal("245.50"),
+    "QQQ": Decimal("610.00"),
+}
+_OTHER_PRICE = Decimal("100.00")
+_BAR_MINUTES = {
+    "ONE_MINUTE": 1, "FIVE_MINUTES": 5, "TEN_MINUTES": 10, "FIFTEEN_MINUTES": 15,
+    "THIRTY_MINUTES": 30, "ONE_HOUR": 60,
+}
+_BAR_DAYS = {
+    "ONE_DAY": 1, "ONE_WEEK": 5, "ONE_MONTH": 21, "THREE_MONTHS": 63, "SIX_MONTHS": 126,
+    "ONE_YEAR": 252,
+}
+_PERIOD_DAYS = {
+    "DAY": 1, "WEEK": 5, "MONTH": 21, "QUARTER": 63, "HALF_YEAR": 126, "YEAR": 252,
+    "FIVE_YEARS": 1260,
+}
+_MAX_BARS = 5000
 
 
 def _order(**values: Any) -> SimpleNamespace:
@@ -204,22 +228,22 @@ class MockPublicSdkClient:
     def get_portfolio(self, account_id: str | None = None) -> Any:
         acct = self._account(account_id)
         position_value = Decimal("143200.00")
-        cash = Decimal("18500.00")
+        cash = Decimal("300000.00")
         return Portfolio.model_construct(
             account_id=acct,
             account_type="MARGIN",
             buying_power=BuyingPower.model_construct(
                 cash_only_buying_power=cash,
-                buying_power=Decimal("50000.00"),
-                options_buying_power=Decimal("25000.00"),
-                day_trade_buying_power=Decimal("100000.00"),
+                buying_power=Decimal("600000.00"),
+                options_buying_power=cash,
+                day_trade_buying_power=Decimal("1200000.00"),
             ),
             equity=[
                 PortfolioEquity.model_construct(type=AssetType.STOCK, value=position_value),
                 PortfolioEquity.model_construct(type=AssetType.CASH, value=cash),
             ],
             cash=cash,
-            total_account_value=Decimal("92500.00"),
+            total_account_value=position_value + cash,
             available_to_withdraw=AvailableToWithdraw.model_construct(
                 cash_only_available_to_withdraw=cash, available_to_withdraw=cash
             ),
@@ -241,18 +265,11 @@ class MockPublicSdkClient:
 
     def get_quotes(self, instruments: list[Any], account_id: str | None = None) -> list[Any]:
         self._account(account_id)
-        prices = {
-            "SPY": Decimal("716.00"),
-            "SPX": Decimal("7160.00"),
-            "XSP": Decimal("716.00"),
-            "AAPL": Decimal("245.50"),
-            "QQQ": Decimal("610.00"),
-        }
         out = []
         now = _now()
         for inst in instruments:
             sym = inst.symbol
-            px = prices.get(sym, Decimal("100.00"))
+            px = _PRICES.get(sym, _OTHER_PRICE)
             prev = px - Decimal("1.10")
             out.append(
                 Quote.model_construct(
@@ -707,13 +724,60 @@ class MockPublicSdkClient:
         trading_session_toggle: TradingSessionToggle | None = None,
         ipo_date: str | None = None,
     ) -> Any:
-        """One regular-session bar on ``today``, whatever the period and options."""
-        bar = SimpleNamespace(
-            timestamp=dt.datetime.combine(self.today, dt.time(14, 30), tzinfo=dt.timezone.utc),
-            open=Decimal("715.00"),
-            high=Decimal("717.00"),
-            low=Decimal("714.50"),
-            close=Decimal("716.00"),
-            volume=150_000,
+        """A made-up price history that ends at the mock quote on ``today``.
+
+        Daily bars by default, 5-minute bars for ``BarPeriod.DAY``, or ``aggregation``. Weekends
+        are skipped, holidays are not. The prices rise about 10% a year with a slow wave, so
+        indicators have something to work on. Timestamps are ISO 8601 text: the SDK returns
+        text, and its exact format in production is not confirmed."""
+        kind = _enum_value(period)
+        days = _PERIOD_DAYS.get(kind, 2520)
+        if kind == "YTD":
+            days = max(1, (self.today - dt.date(self.today.year, 1, 1)).days * 5 // 7)
+        size = _enum_value(aggregation) if aggregation else (
+            "FIVE_MINUTES" if kind == "DAY" else "ONE_DAY"
         )
-        return SimpleNamespace(regular_market=SimpleNamespace(bars=[bar]))
+        minutes = _BAR_MINUTES.get(size, 390)
+        per_day = -(-390 // minutes)
+        step = _BAR_DAYS.get(size, 1)
+        dates: list[dt.date] = []
+        day = self.today
+        while len(dates) < days and len(dates) * per_day < _MAX_BARS:
+            if day.weekday() < 5 or not dates:
+                dates.append(day)
+            day -= dt.timedelta(days=1)
+        starts = [
+            dt.datetime.combine(d, dt.time(14, 30), tzinfo=dt.timezone.utc)
+            + dt.timedelta(minutes=minutes * n)
+            for d in reversed(dates[::step])
+            for n in range(per_day)
+        ][-_MAX_BARS:]
+        last = float(_PRICES.get(symbol, _OTHER_PRICE))
+        bars = []
+        previous = None
+        for n, start in enumerate(starts):
+            ago = (len(starts) - 1 - n) * step / per_day
+            close = last * (1 - 0.10 * min(ago / 252, 8) / 2 + 0.03 * math.sin(-ago / 9))
+            opened = previous if previous is not None else close * 0.999
+            previous = close
+            prices = {
+                "open": opened, "close": close, "value": close,
+                "high": max(opened, close) * 1.002, "low": min(opened, close) * 0.998,
+            }
+            bars.append(SimpleNamespace(
+                timestamp=start.isoformat().replace("+00:00", "Z"),
+                volume=Decimal(150_000 + n % 7 * 10_000),
+                gain_amount=None,
+                gain_percentage=None,
+                **{k: Decimal(str(v)).quantize(Decimal("0.01")) for k, v in prices.items()},
+            ))
+        empty = SimpleNamespace(expected_bars=0, bars=[])
+        return SimpleNamespace(
+            symbol=symbol,
+            period=kind,
+            total_expected_bars=len(bars),
+            previous_close_price=(bars[-2] if len(bars) > 1 else bars[-1]).close,
+            pre_market=empty,
+            regular_market=SimpleNamespace(expected_bars=len(bars), bars=bars),
+            after_market=empty,
+        )

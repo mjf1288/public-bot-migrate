@@ -22,6 +22,6 @@ When the user points you at a `schwab-py` or `tda-api` options bot:
    - Compact OSI format (`SPY261217P00713000`), PM-settled `SPXW`/`NDXP` roots, negative `limit_price` for multi-leg credits, `GTC` -> `GTD`.
 4. **Verify:**
    - Run `public-bot-migrate verify <migrated_file>`.
-   - Confirm `[PASS]`, `broker_writes=0` and `preflights>=1`.
+   - Confirm `[PASS]`, `broker_writes=0` and `preflights>=1`. `[NO ORDERS]` is not a pass.
    - Path B: confirm cancels, replacements and order polling go through the guard (`guard.cancel_order`, `guard.replace_native_order`, `guard.get_order`), each replacement has a new `order_id`, `ReplaceIncompleteError` is handled by reading the original order before retrying, and `PlacementUncertainError` by looking the order up by its `order_id` before placing anything new.
 5. **Report:** Output a tight diff summary, scan counts, and exact commands to run live when the trader is ready (`PUBLIC_LIVE=1`).
