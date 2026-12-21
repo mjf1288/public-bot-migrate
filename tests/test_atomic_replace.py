@@ -260,3 +260,12 @@ def test_mock_replacement_starts_unfilled() -> None:
         limit_price=Decimal("1.10"), stop_price=None, expiration=None,
     ))
     assert sdk.get_order(new_id).filled_quantity == Decimal("0")
+
+
+def test_failed_read_before_a_replace_is_not_blamed_on_indexing() -> None:
+    sdk = _Sdk()
+    g, oid = _placed(sdk)
+    sdk.unreadable.add(oid)
+    with pytest.raises(GuardRejectedError, match="The read failed") as err:
+        g.replace_native_order(oid, *_order("1.10"))
+    assert "indexed" not in str(err.value) and sdk.replace_requests == []

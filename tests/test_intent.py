@@ -290,17 +290,19 @@ def test_gtc_without_cancel_time_still_maps_to_60_days() -> None:
 
 
 @pytest.mark.parametrize(
-    ("now", "expected_utc_hour"),
+    ("now", "expected_utc_hour", "expected_day"),
     [
-        (dt.datetime(2026, 12, 17, 15, 0, tzinfo=dt.timezone.utc), 21),  # EST: 4pm ET = 21:00 UTC
-        (dt.datetime(2026, 6, 17, 15, 0, tzinfo=dt.timezone.utc), 20),  # EDT: 4pm ET = 20:00 UTC
+        (dt.datetime(2026, 12, 17, 15, 0, tzinfo=dt.timezone.utc), 21, dt.date(2027, 2, 15)),  # EST
+        (dt.datetime(2026, 6, 17, 15, 0, tzinfo=dt.timezone.utc), 20, dt.date(2026, 8, 14)),  # not Sunday
     ],
 )
-def test_gtc_maps_to_new_york_close(now: dt.datetime, expected_utc_hour: int) -> None:
+def test_gtc_maps_to_new_york_close(
+    now: dt.datetime, expected_utc_hour: int, expected_day: dt.date
+) -> None:
     exp = gtc_to_gtd_expiration(horizon_days=60, now_utc=now)
     assert exp.tzinfo is not None
     assert exp.hour == expected_utc_hour
-    assert exp.date() == (now + dt.timedelta(days=60)).date()
+    assert exp.date() == expected_day
 
 
 def test_builder_gtc_warns_and_sets_gtd() -> None:
@@ -391,3 +393,25 @@ def test_equity_short_sale_leg_in_combo_gives_a_clear_error() -> None:
     }
     with pytest.raises(UnsupportedOrderError, match="equity short sale leg"):
         build_public_order(parse_schwab_order(spec))
+
+
+def _gtc_expiry(option: str, now: dt.datetime) -> dt.datetime:
+    intent = OrderIntent(
+        legs=(_opt(option, Side.SELL, 1),),
+        price_type=PriceType.LIMIT,
+        limit_price=Decimal("1.00"),
+        duration=Duration.GTC,
+    )
+    with pytest.warns(UserWarning, match="GTC mapped"):
+        order = build_public_order(intent, now_utc=now).order_request
+    return order.expiration.expiration_time.astimezone(ZoneInfo("America/New_York"))
+
+
+def test_gtc_on_an_option_ends_with_the_contract_and_never_on_a_weekend() -> None:
+    today = dt.datetime.now(dt.timezone.utc).replace(hour=15, minute=0)
+    friday = today.date() + dt.timedelta(days=(4 - today.weekday()) % 7 + 7)
+    near = _gtc_expiry(f"SPY{friday:%y%m%d}P00700000", today)
+    assert (near.date(), near.hour) == (friday, 16)
+    far = today.date() + dt.timedelta(days=200)
+    late = _gtc_expiry(f"SPY{far:%y%m%d}P00700000", today).date()
+    assert late.weekday() < 5 and 57 < (late - today.date()).days <= 60

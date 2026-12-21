@@ -1,0 +1,13 @@
+schema_version: "1.1"
+name: schwab-spread-with-oco-exit
+context:
+  scaffold_script: place-files.sh
+expected_outcome: |
+  A ported bot on publicdotcom-py behind ExecutionGuard that places the same bull put
+  spread (sell the ~0.20 delta put, buy the put $5 lower, net CREDIT sent as a negative
+  multi-leg limit price), replaces the entry through the guard and tracks it by the
+  returned order id, and closes with buy-to-close / sell-to-close legs for a net debit.
+  The multi-leg OCO exit and the equity trailing stop cannot be held at Public as-is, so
+  they become bot-managed (or the user is asked) and this is called out. GTC exits are
+  noted as becoming GTD. The bot has a stop switch, passes `public-bot-migrate verify`
+  with broker_writes=0, and has order-equivalence tests. Nothing is sent live.

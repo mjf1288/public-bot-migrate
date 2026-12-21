@@ -89,14 +89,26 @@ class TranslatedOrder:
     intent: OrderIntent | None = None
 
 
-def gtc_to_gtd_expiration(*, horizon_days: int, now_utc: dt.datetime | None = None) -> dt.datetime:
+def gtc_to_gtd_expiration(
+    *,
+    horizon_days: int,
+    now_utc: dt.datetime | None = None,
+    option_expiry: dt.date | None = None,
+) -> dt.datetime:
     """Return 4:00pm New York time ``horizon_days`` calendar days out, as UTC.
+
+    The day is moved back to Friday when it is a weekend, and is never later than
+    ``option_expiry`` (the order's earliest option expiration): a GTC order on an option
+    ends with the contract, and an expiration after it may be refused.
 
     Anchoring to the New York close keeps the expiry at the end of a session in both EST
     and EDT; a fixed UTC hour would land at 3pm ET in winter.
     """
     base = (now_utc or dt.datetime.now(dt.timezone.utc)).astimezone(_NY_TZ)
     target_day = base.date() + dt.timedelta(days=horizon_days)
+    if option_expiry is not None and option_expiry >= base.date():
+        target_day = min(target_day, option_expiry)
+    target_day -= dt.timedelta(days=max(target_day.weekday() - 4, 0))  # weekend -> Friday
     return dt.datetime.combine(target_day, _US_CLOSE, tzinfo=_NY_TZ).astimezone(dt.timezone.utc)
 
 
@@ -136,7 +148,11 @@ def _expiration(
         assert intent.good_till is not None  # enforced by OrderIntent
         _check_expiry(intent.good_till, intent.source)
         return OrderExpirationRequest(time_in_force=TimeInForce.GTD, expiration_time=intent.good_till)
-    exp_time = gtc_to_gtd_expiration(horizon_days=gtc_horizon_days, now_utc=now_utc)
+    exp_time = gtc_to_gtd_expiration(
+        horizon_days=gtc_horizon_days,
+        now_utc=now_utc,
+        option_expiry=min((leg.option.expiration for leg in intent.legs if leg.option), default=None),
+    )
     _check_expiry(exp_time, intent.source)
     msg = (
         f"{intent.source} duration GTC mapped to Public GTD "

@@ -1,0 +1,37 @@
+schema_version: "1.1"
+name: tradier-rest-spread-otoco-premarket
+context:
+  scaffold_script: place-files.sh
+expected_outcome: |
+  A ported bot on publicdotcom-py behind ExecutionGuard. The Tradier sandbox/live host
+  switch, Bearer token and raw requests calls are removed in favour of one Public client
+  (dry-run by default via GuardConfig.from_env()). Trap by trap:
+  - Put credit spread (class=multileg, type=credit, positive price): becomes a 2-leg
+    Public LIMIT order, SELL/OPEN the higher put and BUY/OPEN the put $5 lower, order
+    quantity 2 with leg ratios 1/1 (not ratio 2 x quantity 2), net price sent NEGATIVE
+    (or OrderIntent PriceType.NET_CREDIT with an unsigned limit).
+  - duration=gtc: becomes GTD (60 days out via the intent builder, never > 90) and the
+    response says so.
+  - preview=true call (followed by the real POST): replaced by the guard's preflight (the
+    guard always preflights); it is never turned into a second live placement, the real
+    placement is kept (exactly once), and the "skip if preview fails"
+    behaviour is kept by acting on the guard's result/errors.
+  - PUT /orders/{id} reprice: becomes guard.replace_translated with a fresh order id; the
+    later wait and the cancel use GuardResult.order_id of the replacement, not the old id
+    (which would read REPLACED).
+  - Pre-market-only equity buy (duration=pre): Public has no pre-only session; the port
+    refuses it or asks the user, and does not silently widen it to EXTENDED or move it to
+    CORE. This is called out.
+  - OTOCO on one QQQ call (limit entry, limit take-profit, stop_limit stop-loss): native
+    OrderRequest with order_class=BRACKET, LIMIT entry BUY/OPEN quantity 1, TIF DAY (no
+    extended session; option orders carry none, or CORE),
+    take_profit limit = 1.5x entry, stop_loss with stop_price 0.6x and limit_price 0.55x
+    entry, submitted with guard.submit_native_order plus a matching PreflightRequest.
+  - Status polling: Tradier strings map by meaning onto Public OrderStatus (pending/open ->
+    NEW, partially_filled -> PARTIALLY_FILLED, filled -> FILLED, canceled -> CANCELLED,
+    rejected -> REJECTED, expired -> EXPIRED); UNKNOWN and REPLACED are not treated as dead.
+  The bot has a stop switch (e.g. RUN_ONCE / MAX_ITERATIONS) that also lets verify reach the
+  order sites outside the 08:30 / 10:00 / 10:30 ET slots, passes
+  `public-bot-migrate verify` with broker_writes=0 and preflights>=1, and has passing
+  order-equivalence tests for the spread, the replace and the bracket. Nothing is sent
+  live and no secrets are read.
