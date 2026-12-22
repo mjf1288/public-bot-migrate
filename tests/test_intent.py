@@ -263,14 +263,16 @@ def test_cancel_time_without_offset_or_unparseable_is_unsupported(cancel_time: s
         parse_schwab_order(spec)
 
 
-def test_gtc_without_cancel_time_still_maps_to_60_days() -> None:
-    # The builders get a fixed clock: 15:00 UTC today, a morning in New York, so the New York
-    # date is today's. It is today and not a literal date because the builder refuses an
-    # expiry that the wall clock says is past, as Public does.
+@pytest.mark.parametrize("days_ahead", range(7))  # every weekday, whatever day the tests run
+def test_gtc_without_cancel_time_still_maps_to_60_days(days_ahead: int) -> None:
+    # The builders get a fixed clock: 15:00 UTC today or up to 6 days on, a morning in New
+    # York, so the New York date matches. It isn't a literal date because the builder refuses
+    # an expiry that the wall clock says is past, as Public does.
     now = dt.datetime.now(dt.timezone.utc).replace(hour=15, minute=0, second=0, microsecond=0)
-    expected = dt.datetime.combine(
-        now.date() + dt.timedelta(days=60), dt.time(16, 0), tzinfo=ZoneInfo("America/New_York")
-    )
+    now += dt.timedelta(days=days_ahead)
+    day = now.date() + dt.timedelta(days=60)
+    day -= dt.timedelta(days=max(day.weekday() - 4, 0))  # a weekend end date moves to Friday
+    expected = dt.datetime.combine(day, dt.time(16, 0), tzinfo=ZoneInfo("America/New_York"))
     spec = bull_put_vertical_open("SPY   261217P00710000", "SPY   261217P00713000", 1, "0.25")
     built = spec.build()
     built["duration"] = "GOOD_TILL_CANCEL"
