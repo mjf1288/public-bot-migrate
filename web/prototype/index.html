@@ -1,0 +1,15 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<title>Bot migration prototype</title>
+<meta name="claude:search" content="A clickable prototype of a web tool that moves an options-trading bot from Schwab, IBKR, tastytrade, Alpaca or Tradier to Public. A person drops in Python files or picks a sample, sees the broker calls found, reviews each order side by side, accepts changes, and gets the new bot. Black and white with an aqua accent. Also: broker API migration wizard, code converter.">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Newsreader:opsz,wght@6..72,300&display=swap">
+<link rel="stylesheet" href="style.css">
+</head><body>
+<header><b>Bot migration</b><span class="tag">Prototype</span>
+<nav id="steps" aria-label="Steps"></nav></header>
+<main id="view" tabindex="-1"></main>
+<footer><p>Sample results are recorded from real test migrations of made-up bots, checked against simulated prices. They were never run on a Public account. Nothing here is investment advice.</p></footer>
+<div id="say" role="status"></div>
+<script src="patterns.js"></script><script src="samples.js"></script><script src="scan.js"></script><script src="app.js"></script>
+</body></html>
