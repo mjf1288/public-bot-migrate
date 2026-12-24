@@ -13,7 +13,7 @@ from public_bot_migrate.guard.config import GuardConfig
 
 
 def test_compat_client_full_options_workflow() -> None:
-    sdk = MockPublicSdkClient()
+    sdk = MockPublicSdkClient(today=dt.date(2026, 12, 17))  # the day the clock and orders use
     c = SchwabCompatClient(
         sdk,
         default_account_id=sdk.account_id,
@@ -27,7 +27,7 @@ def test_compat_client_full_options_workflow() -> None:
     assert acct_hash == "ACC123456"
 
     bal = c.get_account(acct_hash, fields=[Client.Account.Fields.POSITIONS]).json()
-    assert bal["securitiesAccount"]["currentBalances"]["buyingPower"] == 50000.0
+    assert bal["securitiesAccount"]["currentBalances"]["buyingPower"] == 600000.0
     assert bal["securitiesAccount"]["positions"][0]["instrument"]["symbol"] == "SPY"
 
     chain = c.get_option_chain(
@@ -83,3 +83,23 @@ assert Utils.extract_order_id(resp)
     assert vres.passed is True
     assert vres.preflight_count == 1
     assert vres.placed_order_count == 0
+
+
+def test_run_starts_the_script_like_python_does(tmp_path: Path) -> None:
+    import subprocess
+    import sys
+
+    (tmp_path / "helper_mod_for_run.py").write_text("VALUE = 7\n")
+    bot = tmp_path / "bot.py"
+    bot.write_text(
+        "import sys, helper_mod_for_run\n"
+        "assert helper_mod_for_run.VALUE == 7\n"
+        "assert sys.argv[1:] == ['--once', 'x'], sys.argv\n"
+        "sys.exit(3)\n"
+    )
+    env = {k: v for k, v in __import__("os").environ.items() if not k.startswith("PUBLIC_")}
+    r = subprocess.run(
+        [sys.executable, "-m", "public_bot_migrate.cli.main", "run", str(bot), "--once", "x"],
+        cwd="/", env=env, capture_output=True, text=True, timeout=60,
+    )
+    assert r.returncode == 3, r.stderr

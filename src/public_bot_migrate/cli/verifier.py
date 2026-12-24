@@ -1,23 +1,242 @@
-"""Offline mock + live preflight-only verifier for migrated bots."""
+"""Offline mock + live preflight-only verifier for migrated bots.
+
+`verify` runs the bot script in a child process and fails closed: no write can reach a
+broker, and any attempt is recorded and fails the run.
+
+* Each run gets its own throwaway Python environment. Its interpreter installs the guards
+  at startup, before any bot code, whatever environment or flags it is started with, and
+  it is the ``python`` first on ``PATH`` and the ``sys.executable`` of every process of the
+  run, so multiprocessing workers and subprocesses are guarded too. Any other Python gets
+  the guards from a generated ``sitecustomize`` first on ``PYTHONPATH``, and a launch that
+  verify can see would start Python unguarded is refused. See ``_verify_guard`` for the
+  details and for what is patched.
+* Every Public client the bot gets (``easy_client``, its aliases, ``PublicApiClient(...)``
+  and subclasses of it, ``MockPublicSdkClient(...)``, leftover ``schwab.auth`` /
+  ``schwab.client.Client``) is a proxy that blocks and records writes and counts
+  preflights. Mock mode needs no network and never sees the user's key; live-preflight
+  mode uses Public's real API for reads and preflights only.
+* ``PUBLIC_LIVE`` is unset and every ``ExecutionGuard`` runs dry-run, without the
+  0DTE time cutoff. A script that hard-codes ``live=True`` or sets ``PUBLIC_LIVE=1`` fails.
+* The parent waits for every process the script started (each guarded process records
+  itself and its children), then reads the events they recorded and decides the verdict
+  from the result the script's own process recorded (not one a process it forked recorded).
+  A run with no result (``os._exit``, ``os.exec*``, a crash), a timeout, or a background
+  process still running at the timeout fails; verify stops what is left. When the run ends,
+  its environment is deleted and its startup hook replaced by one that stops any Python
+  process still starting from it. A watchdog process does the same if verify itself is
+  killed (``kill -9``) before it could.
+* The script sees ``sys.path`` and an absolute ``__file__`` as under ``python SCRIPT``, and a
+  module of its folder is imported in place of one verify loaded first, in the script's
+  process and in the multiprocessing workers that run it again. verify cannot run a script
+  whose folder has a module named like one its guards rely on (such as ``requests.py``) or
+  like one a library verify loaded imports names from (such as ``json.py``).
+
+verify needs macOS or Linux; ``scan`` and ``run`` work on any platform.
+
+Out of scope: verify is a safety net for a bot under migration, not a sandbox for hostile
+code. Code that bypasses the kit, the SDK and the standard HTTP libraries (raw sockets,
+ctypes, another HTTP client, a program such as curl) is not seen; nor is a Python process
+started in a way the launch checks cannot see into (a shell script file, a helper Python
+without public-bot-migrate that launches another Python with a stripped environment).
+"""
 
 from __future__ import annotations
 
-import datetime as dt
-import runpy
+import json
+import os
+import shutil
+import signal
+import stat
+import subprocess
 import sys
+import tempfile
+import time
+import venv
 from dataclasses import dataclass
 from pathlib import Path
-from types import ModuleType
 from typing import Any
 
-from public_bot_migrate.compat.client import (
-    Client,
-    SchwabCompatClient,
-    Utils,
+from public_bot_migrate.cli._verify_guard import (
+    MOCK_SECRET,
+    SECRET_VARS,
+    VerifyLaunchBlocked,
+    VerifyWriteBlocked,
 )
-from public_bot_migrate.compat.client import easy_client as real_easy_client
-from public_bot_migrate.compat.mock_sdk import MockPublicSdkClient
-from public_bot_migrate.guard.config import GuardConfig
+from public_bot_migrate.compat.client import Client, Utils
+from public_bot_migrate.exceptions import MigrationError
+
+_BOOT_MODULE = "_public_bot_migrate_verify_boot"
+_PTH_NAME = "000_public_bot_migrate_verify.pth"
+_RUN_MAX_AGE_S = 24 * 3600
+_INSTALL_FAILED_STATUS = 97
+_WATCHDOG_STOPPED_STATUS = 96  # a watchdog that stopped a run because verify was killed
+
+# Shared by the generated startup files: record why a process cannot run, then stop it.
+_FAIL_FUNCTION = '''
+def _pbm_fail(config, what):
+    import json, os, sys
+    try:
+        fd = os.open(config["events"], os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+        try:
+            line = {"t": "install_failed", "what": what, "pid": os.getpid()}
+            os.write(fd, (json.dumps(line) + "\\n").encode())
+        finally:
+            os.close(fd)
+    except Exception:
+        pass
+    try:
+        sys.stderr.write("public-bot-migrate verify: %s\\n" % (what,))
+        sys.stderr.flush()
+    except Exception:
+        pass
+    os._exit(97)
+'''
+
+# Imported from a .pth file of the run's own environment when its interpreter starts.
+_BOOT_TEMPLATE = (
+    '''\
+# Generated by public-bot-migrate verify for one run. A .pth file imports this module when
+# the run's interpreter starts: it installs the verify guards before any other code runs.
+_PBM_STARTUP_MODULES = frozenset(__import__("sys").modules)  # before this hook imports anything
+_PBM_CONFIG = __import__("json").loads(@CONFIG@)
+'''
+    + _FAIL_FUNCTION
+    + '''
+
+def _pbm_boot():
+    import os
+    import site
+    import sys
+
+    config = _PBM_CONFIG
+    try:
+        before = set(sys.modules)
+        for path in config["sys_path"]:  # what the verify command itself can import
+            if os.path.isdir(path):
+                site.addsitedir(path)
+        # What those folders' .pth files import, `python SCRIPT` would have loaded too.
+        startup = _PBM_STARTUP_MODULES | (set(sys.modules) - before)
+        from public_bot_migrate.cli import _verify_guard
+
+        _verify_guard.install(config, startup_modules=startup)
+    except BaseException as exc:
+        _pbm_fail(config, "the run's Python could not install the verify guards: %r" % (exc,))
+
+
+_pbm_boot()
+'''
+)
+
+# First on PYTHONPATH: guards any other Python a process of the run starts.
+_SITECUSTOMIZE_TEMPLATE = (
+    '''\
+# Generated by public-bot-migrate verify for one run. Installs the verify guards in a
+# Python process of the run before any other code; a process that could reach a broker
+# without them does not run.
+_PBM_CONFIG = __import__("json").loads(@CONFIG@)
+'''
+    + _FAIL_FUNCTION
+    + '''
+
+def _pbm_helper(config, exc):
+    """This Python cannot import public-bot-migrate. If it can import a broker SDK it does
+    not run; otherwise it runs, with those imports blocked."""
+    import importlib.util
+    import json
+    import os
+    import sys
+    import time
+
+    def importable(name):
+        try:
+            return importlib.util.find_spec(name) is not None
+        except Exception:
+            return True  # cannot tell: treat it as able to reach a broker
+
+    found = [name for name in ("public_api_sdk", "schwab") if importable(name)]
+    if found:
+        _pbm_fail(
+            config,
+            "%s can import %s but not public-bot-migrate (%r), so verify cannot guard it; "
+            "start Python workers with sys.executable" % (sys.executable, found[0], exc),
+        )
+
+    class _PbmVerifyBlocker:
+        names = ("public_api_sdk", "schwab", "public_bot_migrate")
+
+        def find_spec(self, name, path=None, target=None):
+            if name.partition(".")[0] in self.names:
+                raise ImportError(
+                    "public-bot-migrate verify: %s cannot be imported in %s, which has no "
+                    "verify guards" % (name, sys.executable)
+                )
+            return None
+
+    sys.meta_path.insert(0, _PbmVerifyBlocker())
+    try:
+        pgid = os.getpgid(0)
+    except OSError:
+        pgid = None
+    line = {"t": "proc_start", "pid": os.getpid(), "pgid": pgid, "start": time.time(),
+            "helper": sys.executable}
+    try:
+        fd = os.open(config["events"], os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+        try:
+            os.write(fd, (json.dumps(line) + "\\n").encode())
+        finally:
+            os.close(fd)
+    except Exception as write_exc:
+        _pbm_fail(config, "could not record a helper process: %r" % (write_exc,))
+
+
+def _pbm_boot():
+    import sys
+
+    config = _PBM_CONFIG
+    try:
+        from public_bot_migrate.cli import _verify_guard
+    except BaseException as exc:
+        _pbm_helper(config, exc)
+        return
+    try:
+        _verify_guard.install(config)  # as any version of the kit this Python has accepts
+    except BaseException as exc:
+        _pbm_fail(config, "could not install the verify guards in %s: %r" % (sys.executable, exc))
+
+
+def _pbm_chain():
+    """Run the sitecustomize this one shadows, if any (after the guards are in place)."""
+    import importlib.machinery
+    import importlib.util
+    import os
+    import sys
+
+    here = os.path.dirname(os.path.abspath(__file__))
+    try:
+        paths = [p for p in sys.path if os.path.abspath(p or ".") != here]
+        spec = importlib.machinery.PathFinder.find_spec("sitecustomize", paths)
+        if spec is not None and spec.loader is not None:
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+    except Exception:
+        pass
+
+
+_pbm_boot()
+_pbm_chain()
+'''
+)
+
+# Replaces the startup hook when the run ends, for any process still starting from it.
+_TOMBSTONE = '''\
+# public-bot-migrate verify: this run has ended. A Python process started from it now
+# would run without the verify guards, so it stops here.
+import os as _os
+import sys as _sys
+
+_sys.stderr.write("public-bot-migrate verify: the verify run has ended; not starting Python\\n")
+_os._exit(97)
+'''
 
 
 @dataclass(frozen=True)
@@ -28,86 +247,526 @@ class VerifyResult:
     preflight_count: int
     placed_order_count: int
     error: str | None = None
+    # Every place/cancel/replace any process of the run attempted. All were blocked; any fails.
+    broker_write_count: int = 0
+    simulated_order_count: int = 0
+
+    @property
+    def reached_an_order(self) -> bool:
+        """Whether the run preflighted or placed anything. A pass without it proves nothing
+        about the bot's orders."""
+        return bool(self.preflight_count or self.simulated_order_count or self.placed_order_count)
 
 
 def verify_script(
     script_path: Path,
     *,
     live_preflight: bool = False,
+    timeout: float | None = None,
+    _real_client_factory: str | None = None,
+    _extra_pythonpath: tuple[str, ...] = (),
 ) -> VerifyResult:
-    """Execute a bot script with placement hard-disabled (dry-run only).
+    """Run a bot script with every broker write blocked (see the module docstring).
 
-    In mock mode (default), injects MockPublicSdkClient so no network or API key
-    is needed. In live-preflight mode, runs against Public's real API with
-    GuardConfig(live=False) enforced so only preflight endpoints are called.
+    ``timeout`` (seconds) stops a bot that never returns; that run fails. The underscored
+    arguments are a test seam: ``_real_client_factory`` ("module:attr") stands in for the
+    real PublicApiClient in live-preflight mode, importable via ``_extra_pythonpath``.
     """
     mode = "live-preflight" if live_preflight else "mock"
-    mock_sdk = MockPublicSdkClient()
-    guard_cfg = GuardConfig(
-        live=False,
-        require_preflight=True,
-        zero_dte_cutoff_et=None,  # Allow verification any time of day
-    )
-    def fixed_clock():
-        return dt.datetime(2026, 12, 17, 15, 0, tzinfo=dt.timezone.utc)
-
-    def _patched_easy_client(*args: Any, **kwargs: Any) -> SchwabCompatClient:
-        kwargs["guard_config"] = guard_cfg
-        if not live_preflight:
-            kwargs["sdk_client"] = mock_sdk
-            kwargs["account_id"] = mock_sdk.account_id
-            return SchwabCompatClient(
-                mock_sdk,
-                default_account_id=mock_sdk.account_id,
-                guard_config=guard_cfg,
-                clock=fixed_clock,
-            )
-        return real_easy_client(*args, **kwargs)
-
-    # Patch both public_bot_migrate and schwab.auth (if imported) for the duration of the run.
-    import public_bot_migrate
-    import public_bot_migrate.compat.client as compat_mod
-
-    orig_top = public_bot_migrate.easy_client
-    orig_compat = compat_mod.easy_client
-    orig_schwab_auth = sys.modules.get("schwab.auth")
-
-    fake_auth = ModuleType("schwab.auth")
-    fake_auth.easy_client = _patched_easy_client  # type: ignore[attr-defined]
-    fake_auth.client_from_token_file = _patched_easy_client  # type: ignore[attr-defined]
-    fake_auth.client_from_login_flow = _patched_easy_client  # type: ignore[attr-defined]
-    fake_auth.client_from_manual_flow = _patched_easy_client  # type: ignore[attr-defined]
-
-    public_bot_migrate.easy_client = _patched_easy_client
-    compat_mod.easy_client = _patched_easy_client
-    if "schwab" in sys.modules or orig_schwab_auth is not None:
-        sys.modules["schwab.auth"] = fake_auth
-
+    fcntl = _fcntl()
+    base = _runs_base()
+    _prune(base)
+    run = Path(tempfile.mkdtemp(prefix="run-", dir=base))
+    lock = os.open(run / ".lock", os.O_WRONLY | os.O_CREAT, 0o600)
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    watchdog: _Watchdog | None = None
     try:
-        runpy.run_path(str(script_path), run_name="__main__")
-        return VerifyResult(
-            script=str(script_path),
-            mode=mode,
-            passed=True,
-            preflight_count=len(mock_sdk.preflight_calls),
-            placed_order_count=len(mock_sdk.placed_orders),
-        )
-    except Exception as exc:
-        return VerifyResult(
-            script=str(script_path),
-            mode=mode,
-            passed=False,
-            preflight_count=len(mock_sdk.preflight_calls),
-            placed_order_count=len(mock_sdk.placed_orders),
-            error=f"{type(exc).__name__}: {exc}",
-        )
+        python, config = _prepare_run(run, mode, _real_client_factory)
+        env = _child_env(config, live_preflight, _extra_pythonpath)
+        events_path = Path(config["events"])
+        watchdog = _start_watchdog(run, config)
+        cmd = [str(python), "-m", "public_bot_migrate.cli._verify_child", str(script_path)]
+        started, started_wall = time.monotonic(), time.time()
+        proc = subprocess.Popen(cmd, env=env, start_new_session=True)
+        _tell_watchdog(watchdog, f"{proc.pid} {started_wall!r}")
+        tracker = _Tracker(events_path, proc.pid, started_wall)
+        timed_out = False
+        leftover: list[int] = []
+        try:
+            try:
+                proc.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                timed_out = True
+            if not timed_out:
+                deadline = None if timeout is None else started + timeout
+                leftover = tracker.wait(deadline)
+        finally:
+            tracker.stop()  # on every path, a KeyboardInterrupt or SIGTERM included
+            returncode = proc.wait()
+        events = _read_events(events_path)
     finally:
-        public_bot_migrate.easy_client = orig_top
-        compat_mod.easy_client = orig_compat
-        if orig_schwab_auth is not None:
-            sys.modules["schwab.auth"] = orig_schwab_auth
-        elif "schwab.auth" in sys.modules and sys.modules["schwab.auth"] is fake_auth:
-            del sys.modules["schwab.auth"]
+        _retire(run)
+        if watchdog is not None:
+            _end_watchdog(watchdog)
+        os.close(lock)
+    return _verdict(
+        str(script_path), mode, events, returncode, timed_out, timeout, leftover, main_pid=proc.pid
+    )
 
 
-__all__ = ["Client", "Utils", "VerifyResult", "verify_script"]
+def _fcntl() -> Any:
+    """The fcntl module. verify needs it, and POSIX process control, to run a bot."""
+    try:
+        import fcntl
+    except ImportError:
+        raise MigrationError(
+            "verify needs macOS or Linux (it runs the bot under POSIX process control); "
+            "scan and run work on this platform."
+        ) from None
+    return fcntl
+
+
+# --- The run's folder ---
+
+
+def _runs_base() -> Path:
+    """A folder of runs that only this user can write to."""
+    base = Path(tempfile.gettempdir()) / f"public-bot-migrate-verify-{os.getuid()}"
+    try:
+        base.mkdir(mode=0o700)
+    except FileExistsError:
+        pass
+    info = os.lstat(base)
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
+        raise MigrationError(f"{base} is not a folder you own; remove it and run verify again.")
+    if stat.S_IMODE(info.st_mode) != 0o700:
+        os.chmod(base, 0o700)
+    return base
+
+
+def _prune(base: Path) -> None:
+    """Delete what finished runs left behind (their stopped startup hooks) after a day."""
+    fcntl = _fcntl()
+    cutoff = time.time() - _RUN_MAX_AGE_S
+    for entry in base.iterdir():
+        try:
+            if entry.is_symlink() or not entry.is_dir() or entry.lstat().st_mtime >= cutoff:
+                continue
+            fd = os.open(entry / ".lock", os.O_WRONLY | os.O_CREAT, 0o600)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)  # a run still going holds it
+            except OSError:
+                continue
+            finally:
+                os.close(fd)
+            shutil.rmtree(entry, ignore_errors=True)
+        except OSError:
+            continue
+
+
+def _prepare_run(run: Path, mode: str, real_client_factory: str | None) -> tuple[Path, dict[str, Any]]:
+    """Create the run's environment and startup files; return its interpreter and settings."""
+    boot = run / "boot"
+    boot.mkdir()
+    events = run / "events.jsonl"
+    events.touch(mode=0o600)
+    venv_dir = run / "venv"
+    try:
+        venv.EnvBuilder(
+            symlinks=True, with_pip=False, system_site_packages=False, clear=True
+        ).create(venv_dir)
+    except Exception as exc:  # noqa: BLE001 - reported as a verify setup failure
+        raise MigrationError(f"verify could not create its Python environment: {exc}") from exc
+    bin_dir = venv_dir / "bin"
+    python = bin_dir / "python"
+    site_dirs = sorted((venv_dir / "lib").glob("python*/site-packages"))
+    if not python.exists() or len(site_dirs) != 1:
+        raise MigrationError(f"verify could not set up its Python environment in {venv_dir}.")
+    config: dict[str, Any] = {
+        "mode": mode,
+        "events": str(events),
+        "boot": str(boot),
+        "venv_bin": str(bin_dir),
+        "real_client_factory": real_client_factory,
+        # What this process can import (the kit, the SDK, an editable install's finder).
+        "sys_path": [p for p in sys.path[1:] if p and os.path.isdir(p)],
+    }
+    literal = repr(json.dumps(config))
+    (site_dirs[0] / f"{_BOOT_MODULE}.py").write_text(
+        _BOOT_TEMPLATE.replace("@CONFIG@", literal), encoding="utf-8"
+    )
+    (site_dirs[0] / _PTH_NAME).write_text(f"import {_BOOT_MODULE}\n", encoding="utf-8")
+    (boot / "sitecustomize.py").write_text(
+        _SITECUSTOMIZE_TEMPLATE.replace("@CONFIG@", literal), encoding="utf-8"
+    )
+    return python, config
+
+
+def _child_env(config: dict[str, Any], live_preflight: bool, extra: tuple[str, ...]) -> dict[str, str]:
+    env = os.environ.copy()
+    for name in ("__PYVENV_LAUNCHER__", "PYTHONEXECUTABLE", "PYTHONHOME"):
+        env.pop(name, None)  # each would make the run's Python start as another interpreter
+    env["PATH"] = os.pathsep.join([config["venv_bin"], env.get("PATH") or os.defpath])
+    env["VIRTUAL_ENV"] = str(Path(config["venv_bin"]).parent)
+    pythonpath = [config["boot"], *extra]
+    if env.get("PYTHONPATH"):
+        pythonpath.append(env["PYTHONPATH"])
+    env["PYTHONPATH"] = os.pathsep.join(pythonpath)
+    # Unset, not "0": a script that defaults PUBLIC_LIVE to "1" (os.environ.setdefault) must
+    # reach GuardConfig.from_env with that default, so verify sees it and fails the run.
+    env.pop("PUBLIC_LIVE", None)
+    if not live_preflight:
+        for name in SECRET_VARS:  # a mock run never sees the user's real key
+            env[name] = MOCK_SECRET
+    return env
+
+
+def _retire(run: Path) -> None:
+    """Stop any Python process still starting from the run, then delete what it used."""
+    boot = run / "boot"
+    try:
+        if boot.is_dir():
+            tmp = boot / "sitecustomize.py.tmp"
+            tmp.write_text(_TOMBSTONE, encoding="utf-8")
+            os.replace(tmp, boot / "sitecustomize.py")
+            shutil.rmtree(boot / "__pycache__", ignore_errors=True)
+    except OSError:
+        pass
+    shutil.rmtree(run / "venv", ignore_errors=True)
+    for name in ("events.jsonl",):
+        try:
+            (run / name).unlink()
+        except OSError:
+            pass
+
+
+# --- The run's processes ---
+
+
+def _signalable(pid: int) -> bool:
+    """Never signal pid 0 or -1 (whole process groups), init, or this process's own group."""
+    return pid > 1 and pid != os.getpid() and pid != os.getpgrp()
+
+
+def _alive(pid: int) -> bool:
+    if not _signalable(pid):
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def _group_alive(pgid: int) -> bool:
+    if not _signalable(pgid):
+        return False
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def _process_start(pid: int) -> float | None:
+    """When a process started (whole seconds), or None if that cannot be told."""
+    try:
+        out = subprocess.run(
+            ["ps", "-o", "lstart=", "-p", str(pid)],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+            env={**os.environ, "LC_ALL": "C"},
+        ).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return None
+    try:
+        return time.mktime(time.strptime(out, "%a %b %d %H:%M:%S %Y")) if out else None
+    except ValueError:
+        return None
+
+
+class _Tracker:
+    """The run's processes, from what each guarded process recorded about itself and its
+    children, plus their process groups (a shell's children stay in its group). A pid or
+    group is only waited for or stopped while it is still the process verify recorded, not
+    a later process that reused the number."""
+
+    _SLACK_S = 2.0  # process start times are whole seconds
+
+    def __init__(self, events_path: Path, main_pid: int | None, main_start: float) -> None:
+        self.events_path = events_path
+        known = {} if main_pid is None else {main_pid: main_start}
+        self.starts: dict[int, float] = dict(known)
+        self.groups: dict[int, float] = dict(known)
+        self.checked: set[int] = set()
+        self.foreign: set[int] = set()
+
+    def refresh(self) -> None:
+        for e in _read_events(self.events_path):
+            if e.get("t") != "proc_start":
+                continue
+            start = e.get("start")
+            when = float(start) if isinstance(start, (int, float)) and start is not True else None
+            for key in ("pid", "child_pid"):
+                pid = e.get(key)
+                if isinstance(pid, int) and not isinstance(pid, bool) and pid > 1:
+                    seen = when if when is not None else self.starts.get(pid, time.time())
+                    self.starts[pid] = min(self.starts.get(pid, seen), seen)
+            pgid = e.get("pgid")
+            if isinstance(pgid, int) and not isinstance(pgid, bool) and pgid > 1:
+                seen = when if when is not None else time.time()
+                self.groups[pgid] = min(self.groups.get(pgid, seen), seen)
+
+    def _ours(self, pid: int, recorded: float | None, recheck: bool) -> bool:
+        if pid in self.foreign or not _signalable(pid):
+            return False
+        if pid in self.checked and not recheck:
+            return True
+        began = _process_start(pid)
+        if began is not None and recorded is not None and began > recorded + self._SLACK_S:
+            self.foreign.add(pid)
+            return False
+        self.checked.add(pid)
+        return True
+
+    def alive(self, *, recheck: bool = False) -> list[tuple[str, int]]:
+        found: list[tuple[str, int]] = []
+        for pgid, seen in sorted(self.groups.items()):
+            # A group outlives its leader only while members are left, so if the leader is
+            # gone the group is still the run's.
+            if _group_alive(pgid) and (not _alive(pgid) or self._ours(pgid, seen, recheck)):
+                found.append(("group", pgid))
+        for pid, began in sorted(self.starts.items()):
+            if _alive(pid) and self._ours(pid, began, recheck):
+                found.append(("pid", pid))
+        return found
+
+    def wait(self, deadline: float | None) -> list[int]:
+        """Wait until every process the run started has exited, so writes they make after
+        the script returns are still recorded. Returns what is still running at the
+        deadline (the run then fails)."""
+        while True:
+            self.refresh()
+            alive = self.alive()
+            if not alive:
+                return []
+            if deadline is not None and time.monotonic() >= deadline:
+                return sorted({ident for _kind, ident in alive})
+            time.sleep(0.05)
+
+    def stop(self) -> None:
+        """Stop everything of the run that is still running."""
+        for _round in range(5):
+            self.refresh()
+            alive = self.alive(recheck=True)
+            if not alive:
+                return
+            for kind, ident in alive:
+                try:
+                    if kind == "group":
+                        os.killpg(ident, signal.SIGKILL)
+                    else:
+                        os.kill(ident, signal.SIGKILL)
+                except OSError:
+                    pass
+            time.sleep(0.05)
+
+
+# --- The watchdog: what verify would have done, if verify itself is killed ---
+
+# The watchdog's program (``python -I -c``). It waits on its lifeline with only the standard
+# library loaded. If verify ends without saying first that the run is over, it loads the kit
+# to stop the run's processes and retire the run.
+_WATCHDOG = '''\
+import json, os, sys
+fd, run, path = int(sys.argv[1]), sys.argv[2], json.loads(sys.argv[3])
+data = b""
+while True:
+    try:
+        chunk = os.read(fd, 4096)
+    except OSError:
+        chunk = b""
+    if not chunk:
+        break
+    data += chunk
+    if b"done" in data.split(b"\\n")[:-1]:
+        sys.exit(0)
+sys.path[:0] = path
+from public_bot_migrate.cli.verifier import _stop_abandoned_run
+sys.exit(_stop_abandoned_run(run, data.decode("utf-8", "replace")))
+'''
+
+_Watchdog = tuple[subprocess.Popen[bytes], int]  # the process, the write end of its lifeline
+
+
+def _start_watchdog(run: Path, config: dict[str, Any]) -> _Watchdog:
+    """Start the run's watchdog; return it and the write end of its lifeline (a pipe).
+
+    Only this process holds the write end (it is never inherited), so the lifeline closes
+    when verify exits, however it exits, ``kill -9`` included. The watchdog runs in its own
+    session, so signals sent to verify's process group do not reach it, with this Python in
+    isolated mode (no current directory, no PYTHON* settings) and this process's import path.
+    """
+    read_end, write_end = os.pipe()
+    try:
+        watchdog = subprocess.Popen(
+            [sys.executable, "-I", "-W", "ignore", "-c", _WATCHDOG, str(read_end), str(run),
+             json.dumps(config["sys_path"])],
+            pass_fds=(read_end,),
+            start_new_session=True,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            env={k: v for k, v in os.environ.items() if k not in SECRET_VARS},
+        )
+    except BaseException:
+        os.close(write_end)
+        raise
+    finally:
+        os.close(read_end)
+    return watchdog, write_end
+
+
+def _tell_watchdog(watchdog: _Watchdog, message: str) -> None:
+    """Write one line to the watchdog's lifeline."""
+    try:
+        os.write(watchdog[1], (message + "\n").encode())
+    except OSError:
+        pass  # it is gone; verify still stops and retires the run itself
+
+
+def _end_watchdog(watchdog: _Watchdog) -> None:
+    """Tell the watchdog that verify stopped and retired the run, then reap it."""
+    proc, lifeline = watchdog
+    _tell_watchdog(watchdog, "done")
+    os.close(lifeline)
+    try:
+        proc.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
+
+
+def _stop_abandoned_run(run_dir: str, messages: str) -> int:
+    """In the watchdog, after verify ended without saying the run was over: stop what is left
+    of the run and retire it, as verify would have. ``messages`` is what verify wrote to the
+    lifeline (the main child's pid and start time, once it started it)."""
+    main_pid: int | None = None
+    main_start = time.time()
+    first = messages.split("\n", 1)[0].split()
+    if len(first) == 2:
+        try:
+            main_pid, main_start = int(first[0]), float(first[1])
+        except ValueError:
+            pass
+    run = Path(run_dir)
+    try:
+        _Tracker(run / "events.jsonl", main_pid, main_start).stop()
+    finally:
+        _retire(run)
+    return _WATCHDOG_STOPPED_STATUS
+
+
+def _read_events(path: Path) -> list[dict[str, Any]]:
+    events: list[dict[str, Any]] = []
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError:
+        return events
+    for line in text.splitlines():
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            event = {"t": "corrupt", "what": line[:200]}
+        events.append(event if isinstance(event, dict) else {"t": "corrupt", "what": line[:200]})
+    return events
+
+
+def _verdict(
+    script: str,
+    mode: str,
+    events: list[dict[str, Any]],
+    returncode: int | None,
+    timed_out: bool,
+    timeout: float | None,
+    leftover: list[int] | None = None,
+    *,
+    main_pid: int,
+) -> VerifyResult:
+    """The run's verdict. Only the script's own process (``main_pid``) reports its result: a
+    process it forked runs to the end of the script too, and its result is not the script's."""
+    writes = [e for e in events if e.get("t") == "write"]
+    violations = [e for e in events if e.get("t") == "violation"]
+    install_failures = [e for e in events if e.get("t") in ("install_failed", "corrupt")]
+    results = [e for e in events if e.get("t") == "result" and e.get("pid") == main_pid]
+    result = results[-1] if results else None
+    # An os.exec* the script's own process went through: the last exec event not followed by
+    # an exec_failed (os.execvp, for one, tries each folder on PATH in turn).
+    execs = [e for e in events if e.get("t") in ("exec", "exec_failed") and e.get("pid") == main_pid]
+    replaced = execs[-1] if execs and execs[-1].get("t") == "exec" else None
+    write_count = len(writes)
+
+    error: str | None = None
+    if timed_out:
+        error = f"The script did not finish within {timeout}s and was stopped."
+    elif leftover:
+        error = (
+            f"The script returned but left background processes running at the {timeout}s "
+            f"timeout (process group or pids {', '.join(map(str, leftover))}); verify stopped "
+            "them. A bot under verify must stop everything it starts."
+        )
+    elif install_failures:
+        error = f"verify could not guard every process: {install_failures[0].get('what')}"
+    elif result is None and returncode == _INSTALL_FAILED_STATUS:
+        error = "verify could not install its guards in the script's process."
+    elif result is None and replaced is not None:
+        error = (
+            f"The script replaced its process with os.exec* ({replaced.get('what')}; exit "
+            f"status {returncode}), so verify cannot see how it ended. verify needs the script "
+            "to return: for example, re-exec only when not under verify, or run the work in a "
+            "subprocess."
+        )
+    elif result is None:
+        error = (
+            "The script ended without returning control to verify (os._exit, an interpreter "
+            f"crash or a signal; exit status {returncode})."
+        )
+    elif result.get("error"):
+        error = str(result["error"])
+    elif violations:
+        error = str(violations[0].get("what"))
+    elif returncode not in (0, None):
+        error = f"The verify process exited with status {returncode} after the script returned."
+    if write_count and error is None:
+        error = (
+            f"{write_count} broker write(s) attempted during verify (all were blocked; "
+            f"first: {writes[0].get('what')})."
+        )
+    elif write_count and error is not None:
+        error += f" Also: {write_count} broker write(s) attempted (all were blocked)."
+
+    return VerifyResult(
+        script=script,
+        mode=mode,
+        passed=error is None,
+        preflight_count=sum(1 for e in events if e.get("t") == "preflight"),
+        placed_order_count=int(result.get("placed_orders", 0)) if result else 0,
+        error=error,
+        broker_write_count=write_count,
+        simulated_order_count=int(result.get("simulated_orders", 0)) if result else 0,
+    )
+
+
+__all__ = [
+    "Client",
+    "Utils",
+    "VerifyLaunchBlocked",
+    "VerifyResult",
+    "VerifyWriteBlocked",
+    "verify_script",
+]

@@ -10,3 +10,6 @@ build/
 .env
 *.jsonl
 token.json
+staging-results*.json
+
+.DS_Store

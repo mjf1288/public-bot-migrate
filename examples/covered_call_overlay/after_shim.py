@@ -2,6 +2,7 @@
 
 import datetime as dt
 import os
+from zoneinfo import ZoneInfo
 
 from schwab.orders.options import option_sell_to_open_limit
 
@@ -18,7 +19,7 @@ def main() -> None:
     acct_hash = client.get_account_numbers().json()[0]["hashValue"]
     acct = client.get_account(acct_hash, fields=[Client.Account.Fields.POSITIONS]).json()
 
-    today = dt.date(2026, 12, 17)
+    today = dt.datetime.now(ZoneInfo("America/New_York")).date()
     for pos in acct["securitiesAccount"].get("positions", []):
         if pos["instrument"]["assetType"] != "EQUITY":
             continue

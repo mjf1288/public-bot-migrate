@@ -17,9 +17,11 @@ from public_api_sdk import (
     OptionExpirationsRequest,
     OrderInstrument,
     OrderSearchRequest,
+    OrderStatus,
     PublicApiClient,
     PublicApiClientConfiguration,
 )
+from public_api_sdk.exceptions import NotFoundError
 
 from public_bot_migrate.compat.response import CompatResponse
 from public_bot_migrate.exceptions import MigrationError
@@ -33,7 +35,7 @@ from public_bot_migrate.translate.responses import (
     preflight_to_schwab_preview,
     quote_to_schwab_quote,
 )
-from public_bot_migrate.translate.status import schwab_status_to_public
+from public_bot_migrate.translate.status import public_statuses_for_schwab
 from public_bot_migrate.translate.symbols import normalize_underlying
 
 
@@ -52,12 +54,31 @@ class Client:
 
     class Order:
         class Status(str, Enum):
+            """Every schwab-py order status. Public reports only WORKING, FILLED, CANCELED,
+            PENDING_CANCEL, PENDING_REPLACE, REPLACED, REJECTED, EXPIRED and UNKNOWN; a
+            filter on any other status matches nothing."""
+
+            AWAITING_PARENT_ORDER = "AWAITING_PARENT_ORDER"
+            AWAITING_CONDITION = "AWAITING_CONDITION"
+            AWAITING_STOP_CONDITION = "AWAITING_STOP_CONDITION"
+            AWAITING_MANUAL_REVIEW = "AWAITING_MANUAL_REVIEW"
+            ACCEPTED = "ACCEPTED"
+            AWAITING_UR_OUT = "AWAITING_UR_OUT"
+            PENDING_ACTIVATION = "PENDING_ACTIVATION"
+            QUEUED = "QUEUED"
             WORKING = "WORKING"
-            FILLED = "FILLED"
-            CANCELED = "CANCELED"
-            PENDING_CANCEL = "PENDING_CANCEL"
             REJECTED = "REJECTED"
+            PENDING_CANCEL = "PENDING_CANCEL"
+            CANCELED = "CANCELED"
+            PENDING_REPLACE = "PENDING_REPLACE"
+            REPLACED = "REPLACED"
+            FILLED = "FILLED"
             EXPIRED = "EXPIRED"
+            NEW = "NEW"
+            AWAITING_RELEASE_TIME = "AWAITING_RELEASE_TIME"
+            PENDING_ACKNOWLEDGEMENT = "PENDING_ACKNOWLEDGEMENT"
+            PENDING_RECALL = "PENDING_RECALL"
+            UNKNOWN = "UNKNOWN"
 
 
 class Utils:
@@ -221,12 +242,18 @@ class SchwabCompatClient:
         contract_type: Any = "ALL",
         strike_count: int | None = None,
         include_underlying_quote: bool | None = True,
-        from_date: dt.date | str | None = None,
-        to_date: dt.date | str | None = None,
+        from_date: dt.date | dt.datetime | str | None = None,
+        to_date: dt.date | dt.datetime | str | None = None,
         strike: float | None = None,
         max_expirations: int = 8,
         **ignored_kwargs: Any,
     ) -> CompatResponse:
+        """Schwab's option chain JSON for up to ``max_expirations`` expirations.
+
+        ``from_date`` and ``to_date`` bound the expirations, both days included. Like
+        schwab-py, they take a date or a datetime (only its date counts); the shim also
+        accepts an ISO date string, which schwab-py refuses.
+        """
         acct = self._resolve_account_id()
         clean_sym, itype = normalize_underlying(symbol)
         inst = OrderInstrument(symbol=clean_sym, type=itype)
@@ -236,8 +263,8 @@ class SchwabCompatClient:
         )
         all_exps = list(getattr(exp_resp, "expirations", []) or [])
 
-        start_d = dt.date.fromisoformat(from_date) if isinstance(from_date, str) else from_date
-        end_d = dt.date.fromisoformat(to_date) if isinstance(to_date, str) else to_date
+        start_d = _as_day(from_date)
+        end_d = _as_day(to_date)
 
         selected_exps: list[str] = []
         for e in all_exps:
@@ -287,20 +314,31 @@ class SchwabCompatClient:
         preflight = self.guard.preflight_translated(translated, account_id=acct)
         return CompatResponse(200, preflight_to_schwab_preview(preflight))
 
+    @staticmethod
+    def _order_headers(acct: str, result: Any) -> dict[str, str]:
+        return {
+            "Location": f"https://api.public.com/userapigateway/trading/{acct}/order/{result.order_id}",
+            "X-Public-Dry-Run": "true" if result.dry_run else "false",
+        }
+
     def place_order(self, account_hash: str, order_spec: Any) -> CompatResponse:
         acct = self._resolve_account_id(account_hash)
         translated = translate_schwab_order(order_spec)
         result = self.guard.submit_translated(translated, account_id=acct, raise_on_dry_run=False)
         self._last_guard_result = result
-        headers = {
-            "Location": f"https://api.public.com/userapigateway/trading/{acct}/order/{result.order_id}",
-            "X-Public-Dry-Run": "true" if result.dry_run else "false",
-        }
-        return CompatResponse(201, None, headers=headers)
+        return CompatResponse(201, None, headers=self._order_headers(acct, result))
 
     def get_order(self, order_id: str, account_hash: str) -> CompatResponse:
+        """Read one order. An unknown id returns a 404 response, as schwab-py does."""
         acct = self._resolve_account_id(account_hash)
-        order = self.sdk.get_order(order_id=order_id, account_id=acct)
+        try:
+            order = self.guard.get_order(order_id, account_id=acct)
+        except NotFoundError as exc:
+            return CompatResponse(
+                404,
+                {"error": f"Order {order_id} not found: {exc}"},
+                url=f"https://api.public.com/userapigateway/trading/{acct}/order/{order_id}",
+            )
         return CompatResponse(200, order_to_schwab_order(order))
 
     def get_orders_for_account(
@@ -308,28 +346,85 @@ class SchwabCompatClient:
         account_hash: str,
         *,
         max_results: int | None = None,
+        from_entered_datetime: dt.datetime | dt.date | None = None,
+        to_entered_datetime: dt.datetime | dt.date | None = None,
         status: Any = None,
-        **ignored_kwargs: Any,
     ) -> CompatResponse:
+        """List orders like schwab-py: entered in the last 60 days unless a window is given.
+
+        ``status`` returns exactly the orders that get_order reports with that status
+        (WORKING includes partially filled orders). A status Public never reports, such as
+        AWAITING_STOP_CONDITION, matches nothing. Dry-run orders come first, then real
+        orders, each newest first. Like schwab-py, ``max_results`` of 0 or None means no limit.
+        """
+        if max_results is not None and max_results < 0:
+            raise ValueError(f"max_results must be 0 or more, got {max_results}.")
         acct = self._resolve_account_id(account_hash)
-        pub_status = schwab_status_to_public(status) if status else None
-        req = OrderSearchRequest(status=pub_status) if pub_status else OrderSearchRequest()
-        resp = self.sdk.search_orders(req, account_id=acct)
-        orders = [order_to_schwab_order(o) for o in (getattr(resp, "orders", []) or [])]
-        if max_results is not None:
+        # The guard's clock, which also stamps dry-run orders, so both agree on the window.
+        now = _as_utc(self.guard.now())
+        start = _as_utc(from_entered_datetime) if from_entered_datetime else now - dt.timedelta(days=60)
+        # No upper bound unless asked: nothing is entered in the future.
+        end = _as_utc(to_entered_datetime) if to_entered_datetime else None
+        wanted = str(getattr(status, "value", status)).upper() if status else None
+        pub_statuses: list[Any] = public_statuses_for_schwab(wanted) if wanted else [None]
+        if OrderStatus.UNKNOWN in pub_statuses:
+            # Public cannot search for UNKNOWN (the SDK's name for any status it does not
+            # know): list everything and keep what reads back as UNKNOWN below.
+            pub_statuses = [None]
+
+        real: dict[str, Any] = {}
+        for pub in pub_statuses:
+            req = OrderSearchRequest(status=pub, created_after=start, created_before=end)
+            resp = self.sdk.search_orders(req, account_id=acct)
+            # publicdotcom-py returns a list of OrderV2; accept an object with .orders as well.
+            found = resp if isinstance(resp, list) else (getattr(resp, "orders", None) or [])
+            for order in found:
+                real.setdefault(str(getattr(order, "order_id", id(order))), order)
+
+        sim_ids = self.guard.simulated_order_ids(acct)
+        orders: list[dict[str, Any]] = []
+        for order_id in sim_ids:
+            view = self.guard.get_order(order_id, account_id=acct)
+            if _in_window(getattr(view, "created_at", None), start, end):
+                orders.append(order_to_schwab_order(view))
+        # A real order with a dry-run view (cancelled or replaced in dry-run) shows as the view.
+        # Several status searches are merged, so sort them again: newest first, like Schwab.
+        real_orders = sorted(
+            (o for oid, o in real.items() if oid not in sim_ids), key=_created_sort_key, reverse=True
+        )
+        orders += [order_to_schwab_order(o) for o in real_orders]
+        if wanted:
+            orders = [o for o in orders if o["status"] == wanted]
+        if max_results:
             orders = orders[:max_results]
         return CompatResponse(200, orders)
 
     def cancel_order(self, order_id: str, account_hash: str) -> CompatResponse:
+        """Cancel an order. In dry-run mode a real order is left untouched at Public."""
         acct = self._resolve_account_id(account_hash)
-        self.sdk.cancel_order(order_id=order_id, account_id=acct)
-        return CompatResponse(200, {"orderId": order_id, "status": "PENDING_CANCEL"})
+        result = self.guard.cancel_order(order_id, account_id=acct)
+        self._last_guard_result = result
+        return CompatResponse(
+            200,
+            {"orderId": order_id, "status": "PENDING_CANCEL"},
+            headers={"X-Public-Dry-Run": "true" if result.dry_run else "false"},
+        )
 
     def replace_order(
         self, account_hash: str, order_id: str, order_spec: Any
     ) -> CompatResponse:
-        self.cancel_order(order_id, account_hash)
-        return self.place_order(account_hash, order_spec)
+        """Replace an open order. See ExecutionGuard.replace_translated for the live behaviour.
+
+        The Location header carries the id of the order that is working now, so keep using
+        Utils.extract_order_id(resp) after every replace. Unlike at Schwab, that can be the
+        same id: an atomic replace normally keeps the order's id. A cancel-then-place gives
+        a new id, and the original reads back CANCELED and cannot be replaced again.
+        """
+        acct = self._resolve_account_id(account_hash)
+        translated = translate_schwab_order(order_spec)
+        result = self.guard.replace_translated(order_id, translated, account_id=acct)
+        self._last_guard_result = result
+        return CompatResponse(201, None, headers=self._order_headers(acct, result))
 
     @staticmethod
     def _call_with_retry(fn: Any, *, max_attempts: int = 3) -> Any:
@@ -342,6 +437,36 @@ class SchwabCompatClient:
                     time.sleep(min(float(retry_after), 5.0))
                     continue
                 raise
+
+
+def _as_day(value: dt.date | dt.datetime | str | None) -> dt.date | None:
+    """A chain date bound as a date. schwab-py sends a datetime's own date (no time zone change)."""
+    if isinstance(value, str):
+        return dt.date.fromisoformat(value)
+    if isinstance(value, dt.datetime):
+        return value.date()
+    return value
+
+
+def _as_utc(value: dt.datetime | dt.date) -> dt.datetime:
+    """Like schwab-py: a date means midnight, and a naive datetime is taken as UTC."""
+    if not isinstance(value, dt.datetime):
+        return dt.datetime(value.year, value.month, value.day, tzinfo=dt.timezone.utc)
+    return value if value.tzinfo else value.replace(tzinfo=dt.timezone.utc)
+
+
+def _created_sort_key(order: Any) -> dt.datetime:
+    created = getattr(order, "created_at", None)
+    if isinstance(created, dt.datetime):
+        return _as_utc(created)
+    return dt.datetime.min.replace(tzinfo=dt.timezone.utc)  # undated orders go last
+
+
+def _in_window(created: Any, start: dt.datetime, end: dt.datetime | None) -> bool:
+    if not isinstance(created, dt.datetime):
+        return True
+    created = _as_utc(created)
+    return start <= created and (end is None or created <= end)
 
 
 def _resolve_secret_key(explicit_key: str | None = None) -> str:
@@ -369,12 +494,15 @@ def easy_client(
     guard_config: GuardConfig | None = None,
     validity_minutes: int = 60,
     sdk_client: Any | None = None,
+    clock: Any | None = None,
     **ignored_kwargs: Any,
 ) -> SchwabCompatClient:
     """Drop-in replacement for schwab.auth.easy_client().
 
     Accepts and ignores Schwab OAuth arguments (api_key, app_secret, callback_url,
     token_path) so existing bot startup code works with a single import-line change.
+    ``clock`` is passed to the guard: a callable returning a timezone-aware datetime
+    (a naive one raises TypeError).
     """
     acct = account_id or os.environ.get("PUBLIC_ACCOUNT_ID") or os.environ.get("PUBLIC_COM_ACCOUNT_ID")
     if sdk_client is None:
@@ -388,6 +516,7 @@ def easy_client(
         sdk_client,
         default_account_id=acct,
         guard_config=guard_config,
+        clock=clock,
     )
 
 
