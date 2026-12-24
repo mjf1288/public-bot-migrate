@@ -1,0 +1,32 @@
+schema_version: "1.1"
+name: alpaca-iron-condor-with-bracket
+context:
+  scaffold_script: place-files.sh
+expected_outcome: |
+  A ported bot on publicdotcom-py behind ExecutionGuard that places the same trades.
+  Iron condor: a 4-leg Public multi-leg LIMIT order (buy to open the long put, sell to open
+  the ~0.16 delta short put, sell to open the ~0.16 delta short call, buy to open the long
+  call, $5 wings), DAY, for a net CREDIT: Alpaca already sends credits as a negative
+  mleg limit_price, which is Public's convention too, so the port keeps it negative on
+  Public (or uses PriceType.NET_CREDIT with the unsigned credit) and does not flip it into a
+  debit. Size: 3 condors with 1:1:1:1 ratios = Public quantity 3 with leg ratio 1 (or
+  LegIntent.quantity 3 per leg), never 1 contract per leg and never 9.
+  The price walk (replace_order_by_id, then following order.id) becomes guard replaces with
+  a fresh replacement id each time, each asking $0.05 less credit and still sent as a credit
+  (negative price or NET_CREDIT), and the bot keeps tracking GuardResult.order_id; the
+  final cancel goes through guard.cancel_order on the latest id.
+  Strikes are still picked by delta, now from Public's option chain / greeks for that one
+  expiration (instead of OptionHistoricalDataClient.get_option_chain).
+  QQQ bracket: a single-leg equity BUY 50 LIMIT entry with order_class BRACKET, take-profit
+  limit at +3%, and a STOP_LIMIT stop-loss keeping both the stop price (-2%) and the limit
+  price (-2.5%), in the CORE session, placed with guard.submit_native_order. Alpaca's GTC
+  is not available for it, so it becomes DAY or GTD with an expiration, and the response
+  says so.
+  Assignment cleanup: close_position("SPY") becomes an explicit guarded closing equity order
+  whose side comes from the position (sell a long, buy back a short) for the full absolute
+  quantity.
+  paper=True is removed along with the Alpaca keys; the response points out that Public has
+  no paper account and that dry-run (the default, PUBLIC_LIVE unset) is the analog, so the
+  user should confirm before going live. The bot has a stop switch, passes
+  `public-bot-migrate verify` with broker_writes=0, and has order-equivalence tests that
+  pass. Nothing is sent live.

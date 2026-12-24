@@ -14,7 +14,7 @@ Move active `schwab-py` (and legacy `tda-api`) Python options bots to the [Publi
    # After:
    from public_bot_migrate import Client, Utils, easy_client
    ```
-2. **Path B — Native `publicdotcom-py` Port (Agent-Assisted):** Point Claude Code or Cursor at your bot using `agents/` to rewrite it cleanly onto Public's official `publicdotcom-py` SDK wrapped in `ExecutionGuard`.
+2. **Path B — Native `publicdotcom-py` Port (Agent-Assisted):** Point Claude Code at your bot with the `migrate-bot-to-public` skill (`.claude/skills/`; Schwab/TDA, IBKR, TastyTrade, Alpaca and Tradier), or Cursor and other agents with `agents/AGENTS.md`, to rewrite it onto Public's official `publicdotcom-py` SDK wrapped in `ExecutionGuard`.
 
 On Path A every order action (place, cancel, replace) goes through `ExecutionGuard` automatically. On Path B the bot calls the guard itself: `submit_native_order`, `cancel_order`, `replace_native_order`, and `get_order` for polling (a dry-run order does not exist at Public, so `PublicApiClient.get_order` cannot see it).
 - **Dry-run by default** (`PUBLIC_LIVE=1` required to submit live orders). In dry-run nothing the guard handles changes at Public: placements and replacements are preflighted and kept in a simulated order book (in memory and thread-safe, shared by every client on the same SDK object) that `get_order` can poll, and a cancel of a real order is blocked; the order reads back `CANCELED` while the real one is left alone.
@@ -74,7 +74,8 @@ PUBLIC_LIVE=1 public-bot-migrate run examples/0dte_credit_spread/after_shim.py
   - `iron_condor/` — 4-leg SPY condor (`OrderBuilder` + native SDK)
   - `covered_call_overlay/` — position-aware covered call writer
   - `tda_legacy/` — legacy `tda-api` `SPY_121726C720` symbol migration
-- `agents/` — agent migration contract (`AGENTS.md`), Claude Code skill, MCP verification guide, and copy-paste prompts; the Claude Code subagent is `.claude/agents/schwab-migrator.md` at the repo root
+- `.claude/skills/migrate-bot-to-public/` — the Claude Code migration skill: workflow, a reference per source broker (each with the date it was last checked and the official docs to re-check), the Public target reference, and a scanner that finds a bot's broker calls
+- `agents/` — agent migration contract (`AGENTS.md`) for Cursor and other agents, MCP verification guide, and copy-paste prompts; the Schwab subagent is `.claude/agents/schwab-migrator.md`
 - `MIGRATION_MAP.md` — full method/field/enum mapping and v1 gaps
 - `docs/staging-test-plan.md` — what is confirmed on Public's staging about replaced orders, and a script to check the rest
 - `docs/adding-a-broker.md` — how to add TastyTrade, Alpaca, Tradier or IBKR on top of `OrderIntent`

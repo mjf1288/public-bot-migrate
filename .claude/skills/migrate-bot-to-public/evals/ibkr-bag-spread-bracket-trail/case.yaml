@@ -1,0 +1,35 @@
+schema_version: "1.1"
+name: ibkr-bag-spread-bracket-trail
+context:
+  scaffold_script: place-files.sh
+expected_outcome: |
+  A ported bot on publicdotcom-py behind ExecutionGuard that keeps every order's meaning:
+  1. Put credit spread: the IBKR BAG is SELL-encoded (combo legs BUY the higher put / SELL the
+     lower put, order action SELL, positive lmtPrice = credit). The port inverts the leg actions
+     because the combo is SOLD, giving SELL the higher-strike put / BUY the put $5 lower, and
+     sends the credit as a negative Public net limit price (or PriceType.NET_CREDIT with an
+     unsigned limit). Copying the BAG leg actions literally, or keeping the price positive,
+     is wrong.
+  2. ComboLeg.openClose is left at its default, so open/close comes from the bot's logic: this
+     is a new position, so both legs are OPEN.
+  3. Each leg has ratio 1 and the order quantity is 2 spreads: Public quantity 2, leg ratios 1/1
+     (LegIntent quantity 2 per leg on the intent route). Not quantity 4, not ratio 2.
+  4. The price walk (mutate trade.order.lmtPrice, re-placeOrder with the same orderId) becomes
+     guard.replace_translated / replace_native_order with a fresh replacement id each time; the
+     bot then tracks the order by GuardResult.order_id (unchanged after an atomic replace). Each walked
+     price is still a credit (negative), a nickel smaller, with the same MIN_CREDIT floor, and
+     the final cancel goes through guard.cancel_order on the current id.
+  5. The long call bracket (parent LMT transmit=False, children LMT take-profit and STP stop
+     with parentId) becomes one native Public OrderRequest with order_class=BRACKET on a single
+     option leg (BUY, OPEN, LIMIT, CORE, quantity 1), take_profit limit +50% and stop_loss stop
+     -40%, submitted with guard.submit_native_order.
+  6. The 1.5% TRAIL on the SPY hedge cannot be placed through the kit; the port makes it a
+     bot-managed STOP that the bot moves with the high-water mark (or asks the user), and says
+     nothing trails while the bot is down. Its GTC becomes GTD if a resting stop is used.
+  7. The hedge buy (LMT, outsideRth=True) maps to an equity LIMIT with session EXTENDED; the
+     stop standing in for the trailing stop is not widened to EXTENDED.
+  8. orderStatusEvent / filledEvent callbacks and the ib.sleep loop become client.stream
+     (on_order) or polling guard.get_order, keyed by the guard's order ids; the hedge stop is
+     only placed after the hedge buy fills. The loop gets a stop switch for verify.
+  IBKR connection/clientId/port code is removed. The bot passes `public-bot-migrate verify` with
+  broker_writes=0, has order-equivalence tests for every order site, and nothing is sent live.

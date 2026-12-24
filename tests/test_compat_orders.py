@@ -296,9 +296,11 @@ def test_read_back_order_round_trips_to_the_same_public_terms(live: bool) -> Non
     # The GTC order is built 10 days ago, so its expiry (then + 60 days) differs from what a
     # GTC built today would get. Only an expiry carried through the read-back matches it.
     then = dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=10)
+    later = then + dt.timedelta(days=200)  # outlives the 60 days
+    call = f"SPY   {later:%y%m%d}C00720000"
     for spec in (
         _spread(),
-        option_buy_to_open_limit(CALL, 2, "1.00").set_duration(Duration.GOOD_TILL_CANCEL),
+        option_buy_to_open_limit(call, 2, "1.00").set_duration(Duration.GOOD_TILL_CANCEL),
         equity_sell_market("AAPL", 10).set_order_type(OrderType.STOP).set_stop_price("230.00"),
     ):
         first = parse_schwab_order(spec)

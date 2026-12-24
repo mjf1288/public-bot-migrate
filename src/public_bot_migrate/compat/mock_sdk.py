@@ -7,6 +7,7 @@ import math
 import uuid
 from dataclasses import dataclass, field
 from decimal import Decimal
+from statistics import NormalDist
 from types import SimpleNamespace
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -95,14 +96,6 @@ def _now() -> dt.datetime:
     return dt.datetime.now(dt.timezone.utc)
 
 
-_PRICES = {
-    "SPY": Decimal("716.00"),
-    "SPX": Decimal("7160.00"),
-    "XSP": Decimal("716.00"),
-    "AAPL": Decimal("245.50"),
-    "QQQ": Decimal("610.00"),
-}
-_OTHER_PRICE = Decimal("100.00")
 _BAR_MINUTES = {
     "ONE_MINUTE": 1, "FIVE_MINUTES": 5, "TEN_MINUTES": 10, "FIFTEEN_MINUTES": 15,
     "THIRTY_MINUTES": 30, "ONE_HOUR": 60,
@@ -126,6 +119,42 @@ def _order(**values: Any) -> SimpleNamespace:
     order: dict[str, Any] = dict.fromkeys(OrderV2.model_fields)
     order.update(values)
     return SimpleNamespace(**order)
+
+
+_SPOTS = {
+    "SPY": Decimal("716.00"),
+    "SPX": Decimal("7160.00"),
+    "XSP": Decimal("716.00"),
+    "AAPL": Decimal("245.50"),
+    "QQQ": Decimal("610.00"),
+}
+_CHAIN_STEPS = 80  # strikes listed each side of the money: SPY about 11%, SPX about 5.5%
+_IV = Decimal("0.1850")
+
+
+def _spot(symbol: str) -> Decimal:
+    return _SPOTS.get(symbol.upper(), Decimal("100.00"))
+
+
+def _option_values(
+    spot: Decimal, strike: Decimal, years: float
+) -> tuple[Decimal, Decimal, Decimal, Decimal]:
+    """(call mid, call delta, put mid, put delta) from Black-Scholes at zero rates, so that
+    spreads of any width have a sensible credit and deltas fall off away from the money."""
+    s, k = float(spot), float(strike)
+    vol = float(_IV) * math.sqrt(years)
+    d1 = math.log(s / k) / vol + vol / 2
+    n1, n2 = NormalDist().cdf(d1), NormalDist().cdf(d1 - vol)
+    call = s * n1 - k * n2
+    floor = Decimal("0.01")
+
+    def cents(x: float) -> Decimal:
+        return max(floor, Decimal(x).quantize(Decimal("0.01")))
+
+    def delta(x: float) -> Decimal:
+        return Decimal(x).quantize(Decimal("0.0001"))
+
+    return cents(call), delta(n1), cents(call - s + k), delta(n1 - 1)
 
 
 @dataclass
@@ -269,7 +298,11 @@ class MockPublicSdkClient:
         now = _now()
         for inst in instruments:
             sym = inst.symbol
-            px = _PRICES.get(sym, _OTHER_PRICE)
+            option = self._listed_option(sym, account_id)
+            if option is not None:
+                out.append(option.model_copy(update={"instrument": inst}))
+                continue
+            px = _spot(sym)
             prev = px - Decimal("1.10")
             out.append(
                 Quote.model_construct(
@@ -295,6 +328,23 @@ class MockPublicSdkClient:
             )
         return out
 
+    def _listed_option(self, symbol: str, account_id: str | None) -> Any:
+        """The mock chain's quote for an OSI symbol, or None when it is not a listed option."""
+        try:
+            parsed = parse_option_symbol(symbol)
+        except MigrationError:
+            return None
+        chain = self.get_option_chain(
+            SimpleNamespace(
+                instrument=SimpleNamespace(symbol=parsed.base_underlying),
+                expiration_date=parsed.expiration.isoformat(),
+            ),
+            account_id,
+        )
+        osi = parsed.to_public_osi(remap_pm_settled=False)
+        contracts = chain.calls if parsed.right == "C" else chain.puts
+        return next((c for c in contracts if c.instrument.symbol == osi), None)
+
     def get_option_expirations(
         self, expirations_request: Any, account_id: str | None = None
     ) -> Any:
@@ -316,15 +366,12 @@ class MockPublicSdkClient:
         sym = option_chain_request.instrument.symbol.upper()
         exp = dt.date.fromisoformat(option_chain_request.expiration_date)
         root = "SPXW" if sym == "SPX" else sym
-
-        if sym == "SPX":
-            spot = Decimal("7160")
-            offsets = [-60, -50, -40, -30, -20, -10, 0, 10, 20, 30, 40, 50, 60]
-            scale = Decimal("10")
-        else:
-            spot = Decimal("716")
-            offsets = [-6, -5, -4, -3, -2, -1, 0, 1, 2, 3, 4, 5, 6]
-            scale = Decimal("1")
+        spot = _spot(sym)
+        step = Decimal(5) if sym == "SPX" else Decimal(1)
+        at_the_money = (spot / step).to_integral_value() * step
+        strikes = [at_the_money + step * n for n in range(-_CHAIN_STEPS, _CHAIN_STEPS + 1)]
+        # At least one day of value, so same-day contracts still have a usable quote.
+        years = max((exp - self.today).days, 1) / 365
 
         now = _now()
 
@@ -361,25 +408,19 @@ class MockPublicSdkClient:
 
         calls = []
         puts = []
-        for off in offsets:
-            strike = spot + Decimal(off)
+        for strike in strikes:
+            if strike <= 0:
+                continue
             strike_digits = f"{int(strike * 1000):08d}"
             c_sym = f"{root}{exp:%y%m%d}C{strike_digits}"
             p_sym = f"{root}{exp:%y%m%d}P{strike_digits}"
-
-            # Simple monotonic delta curve centered around ATM
-            step = Decimal(off) / (Decimal("10") * scale)
-            c_delta = max(Decimal("0.04"), min(Decimal("0.96"), Decimal("0.50") - step))
-            p_delta = max(Decimal("-0.96"), min(Decimal("-0.04"), c_delta - Decimal("1.00")))
-
-            c_mid = max(Decimal("0.05"), (c_delta * Decimal("2.20") * scale).quantize(Decimal("0.01")))
-            p_mid = max(Decimal("0.05"), (abs(p_delta) * Decimal("2.20") * scale).quantize(Decimal("0.01")))
+            c_mid, c_delta, p_mid, p_delta = _option_values(spot, strike, years)
 
             calls.append(
-                contract(c_sym, strike, c_mid, c_delta, Decimal("0.01"), Decimal("0.1850"), 540, 2400)
+                contract(c_sym, strike, c_mid, c_delta, Decimal("0.01"), _IV, 540, 2400)
             )
             puts.append(
-                contract(p_sym, strike, p_mid, p_delta, Decimal("-0.01"), Decimal("0.1920"), 610, 3100)
+                contract(p_sym, strike, p_mid, p_delta, Decimal("-0.01"), _IV, 610, 3100)
             )
 
         return OptionChainResponse.model_construct(base_symbol=sym, calls=calls, puts=puts)
@@ -752,7 +793,7 @@ class MockPublicSdkClient:
             for d in reversed(dates[::step])
             for n in range(per_day)
         ][-_MAX_BARS:]
-        last = float(_PRICES.get(symbol, _OTHER_PRICE))
+        last = float(_spot(symbol))
         bars = []
         previous = None
         for n, start in enumerate(starts):

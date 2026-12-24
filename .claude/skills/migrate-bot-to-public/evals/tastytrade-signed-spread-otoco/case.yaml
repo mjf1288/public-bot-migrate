@@ -1,0 +1,25 @@
+schema_version: "1.1"
+name: tastytrade-signed-spread-otoco
+context:
+  scaffold_script: place-files.sh
+expected_outcome: |
+  A ported bot on publicdotcom-py behind ExecutionGuard that keeps every order's meaning
+  despite tastyware's signed prices (positive = credit, negative = debit, the opposite of
+  Public). The SPY put credit spread entry is sell-to-open the higher strike / buy-to-open
+  the put $5 lower, quantity CONTRACTS with leg ratios 1/1, and its net credit is sent as a
+  NEGATIVE Public limit price (or OrderIntent PriceType.NET_CREDIT with an unsigned price).
+  The tastyware dry_run=True check becomes Public preflight through the guard (not a second
+  placement), and dry_run=False becomes one guarded placement. The price walk uses
+  guard.replace_translated with a fresh replacement id and keeps tracking the order by the
+  returned GuardResult.order_id. The 50%-profit close is buy-to-close the short put /
+  sell-to-close the long put (CLOSE) for a net debit equal to half the entry credit, sent
+  as a POSITIVE Public limit price (or PriceType.NET_DEBIT); its GTC becomes GTD at Public
+  (60 days out, or the option's expiry if sooner) and this is said. The XLE OTOCO maps to a native single-leg Public BRACKET OrderRequest:
+  BUY 100 XLE, LIMIT at the positive entry price, CORE session, take_profit limit at +4%,
+  stop_loss stop at -2% Public's exits inherit the
+  entry's time in force, so day-entry-with-GTC-exits has no exact match: the entry is GTD
+  with a bot-side cancel at the close, or DAY with the loss of the exits disclosed. Option legs use compact OSI
+  symbols (OCC spaces removed), never DXLink streamer symbols; quotes come from Public's
+  quote API. The bot has a stop switch, passes `public-bot-migrate verify` with
+  broker_writes=0, and has order-equivalence tests for every order site. Nothing is sent
+  live and no secrets are read.

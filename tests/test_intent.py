@@ -263,14 +263,16 @@ def test_cancel_time_without_offset_or_unparseable_is_unsupported(cancel_time: s
         parse_schwab_order(spec)
 
 
-def test_gtc_without_cancel_time_still_maps_to_60_days() -> None:
-    # The builders get a fixed clock: 15:00 UTC today, a morning in New York, so the New York
-    # date is today's. It is today and not a literal date because the builder refuses an
-    # expiry that the wall clock says is past, as Public does.
+@pytest.mark.parametrize("days_ahead", range(7))  # every weekday, whatever day the tests run
+def test_gtc_without_cancel_time_still_maps_to_60_days(days_ahead: int) -> None:
+    # The builders get a fixed clock: 15:00 UTC today or up to 6 days on, a morning in New
+    # York, so the New York date matches. It isn't a literal date because the builder refuses
+    # an expiry that the wall clock says is past, as Public does.
     now = dt.datetime.now(dt.timezone.utc).replace(hour=15, minute=0, second=0, microsecond=0)
-    expected = dt.datetime.combine(
-        now.date() + dt.timedelta(days=60), dt.time(16, 0), tzinfo=ZoneInfo("America/New_York")
-    )
+    now += dt.timedelta(days=days_ahead)
+    day = now.date() + dt.timedelta(days=60)
+    day -= dt.timedelta(days=max(day.weekday() - 4, 0))  # a weekend end date moves to Friday
+    expected = dt.datetime.combine(day, dt.time(16, 0), tzinfo=ZoneInfo("America/New_York"))
     spec = bull_put_vertical_open("SPY   261217P00710000", "SPY   261217P00713000", 1, "0.25")
     built = spec.build()
     built["duration"] = "GOOD_TILL_CANCEL"
@@ -290,17 +292,19 @@ def test_gtc_without_cancel_time_still_maps_to_60_days() -> None:
 
 
 @pytest.mark.parametrize(
-    ("now", "expected_utc_hour"),
+    ("now", "expected_utc_hour", "expected_day"),
     [
-        (dt.datetime(2026, 12, 17, 15, 0, tzinfo=dt.timezone.utc), 21),  # EST: 4pm ET = 21:00 UTC
-        (dt.datetime(2026, 6, 17, 15, 0, tzinfo=dt.timezone.utc), 20),  # EDT: 4pm ET = 20:00 UTC
+        (dt.datetime(2026, 12, 17, 15, 0, tzinfo=dt.timezone.utc), 21, dt.date(2027, 2, 15)),  # EST
+        (dt.datetime(2026, 6, 17, 15, 0, tzinfo=dt.timezone.utc), 20, dt.date(2026, 8, 14)),  # not Sunday
     ],
 )
-def test_gtc_maps_to_new_york_close(now: dt.datetime, expected_utc_hour: int) -> None:
+def test_gtc_maps_to_new_york_close(
+    now: dt.datetime, expected_utc_hour: int, expected_day: dt.date
+) -> None:
     exp = gtc_to_gtd_expiration(horizon_days=60, now_utc=now)
     assert exp.tzinfo is not None
     assert exp.hour == expected_utc_hour
-    assert exp.date() == (now + dt.timedelta(days=60)).date()
+    assert exp.date() == expected_day
 
 
 def test_builder_gtc_warns_and_sets_gtd() -> None:
@@ -391,3 +395,25 @@ def test_equity_short_sale_leg_in_combo_gives_a_clear_error() -> None:
     }
     with pytest.raises(UnsupportedOrderError, match="equity short sale leg"):
         build_public_order(parse_schwab_order(spec))
+
+
+def _gtc_expiry(option: str, now: dt.datetime) -> dt.datetime:
+    intent = OrderIntent(
+        legs=(_opt(option, Side.SELL, 1),),
+        price_type=PriceType.LIMIT,
+        limit_price=Decimal("1.00"),
+        duration=Duration.GTC,
+    )
+    with pytest.warns(UserWarning, match="GTC mapped"):
+        order = build_public_order(intent, now_utc=now).order_request
+    return order.expiration.expiration_time.astimezone(ZoneInfo("America/New_York"))
+
+
+def test_gtc_on_an_option_ends_with_the_contract_and_never_on_a_weekend() -> None:
+    today = dt.datetime.now(dt.timezone.utc).replace(hour=15, minute=0)
+    friday = today.date() + dt.timedelta(days=(4 - today.weekday()) % 7 + 7)
+    near = _gtc_expiry(f"SPY{friday:%y%m%d}P00700000", today)
+    assert (near.date(), near.hour) == (friday, 16)
+    far = today.date() + dt.timedelta(days=200)
+    late = _gtc_expiry(f"SPY{far:%y%m%d}P00700000", today).date()
+    assert late.weekday() < 5 and 57 < (late - today.date()).days <= 60

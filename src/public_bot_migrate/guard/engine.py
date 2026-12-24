@@ -1656,7 +1656,9 @@ class ExecutionGuard:
         except Exception as exc:  # noqa: BLE001 - any read failure means "state unknown"
             why = (
                 "Public had not indexed the new order yet; try again in a moment."
-                if order_id in self._recent_live_ids
+                if order_id in self._recent_live_ids and isinstance(exc, NotFoundError)
+                else "The read failed; try again in a moment."
+                if not isinstance(exc, NotFoundError)
                 else "Public's get_order only returns orders created in the last 30 days."
             )
             self._reject(
