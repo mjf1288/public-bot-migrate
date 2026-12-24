@@ -13,4 +13,7 @@ When migrating any file that imports `schwab` or `tda`:
 - Public option symbols are compact OSI (`SPY261217P00713000`) with PM-settled index roots only (`SPXW`, `NDXP`).
 - Multi-leg credit orders take a **negative** `limit_price` on `MultilegOrderRequest` and `PreflightMultiLegRequest` (positive for debit).
 - Public supports `TimeInForce.DAY` and `TimeInForce.GTD` only (no `GTC`).
-- Never bypass preflight or enable `PUBLIC_LIVE=1` during migration. Always finish with `public-bot-migrate verify <file>`.
+- On Path B, route every write and poll through `ExecutionGuard`: `submit_native_order`, `cancel_order`, `replace_native_order`, and `get_order` — never call `client.place_*`, `client.cancel_*`, or `client.cancel_and_replace_order` directly. Keep `GuardConfig.from_env()` rather than hard-coding `live=True` or `require_preflight=False`.
+- Give every replacement a fresh `order_id` and track the order by `GuardResult.order_id` afterwards (`Utils.extract_order_id` on Path A).
+- Handle `ReplaceIncompleteError` by reading the original order (and `replacement_order_id` when set) before retrying — if `NEW`, replace again with a fresh `order_id`; never submit the replacement as a new order. Handle `PlacementUncertainError` by looking up the order by its `order_id` before placing anything new.
+- Never bypass preflight or enable `PUBLIC_LIVE=1` during migration. Always finish with `public-bot-migrate verify <file>` and confirm `[PASS]`, `broker_writes=0`, and `preflights>=1` (`[NO ORDERS]` is not a pass).
